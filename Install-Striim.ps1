@@ -34,6 +34,11 @@ $ProgressPreference = 'SilentlyContinue'
 
 # System.Net.Http is not auto-loaded on Windows PowerShell 5.1.
 try { Add-Type -AssemblyName System.Net.Http -ErrorAction Stop } catch { }
+# Windows PowerShell 5.1 runs on .NET Framework with a default of SSL3/TLS 1.0 unless the OS opts it
+# in, and GitHub/Striim downloads require TLS 1.2. Set it once, for every .NET web call in this run
+# (the release-URL check used to fail on exactly this and report 'could not confirm' for a version
+# that existed).
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 
 $script:ScriptPath  = $PSCommandPath
 $script:ScriptDir   = Split-Path -Parent $PSCommandPath
@@ -59,6 +64,11 @@ try {
 $script:DownloadDir = Join-Path $script:WorkingDir 'downloads'
 $script:TranscriptPath = $null
 $script:WarningsCollected = New-Object System.Collections.ArrayList
+
+# Version of THIS installer script. Bump on every change that ships. Shown in the header and the
+# transcript together with a hash of the file actually running, so a stale copy (raw.githubusercontent
+# caches for a few minutes) or a locally edited one is obvious from a screenshot or a log.
+$script:InstallerVersion = '2026.12.01.3'
 
 $script:DefaultStriimVersion   = '5.4.0.6'
 $script:MinSupportedVersion    = [version]'5.0'
@@ -130,9 +140,17 @@ function Test-IsAdmin {
 #endregion Bootstrap
 
 #region UI
+function Get-InstallerIdentity {
+    # 'v<version> (sha256 <first 12>)' for the running script file.
+    $hash = 'unknown'
+    try { $hash = (Get-FileHash -LiteralPath $script:ScriptPath -Algorithm SHA256).Hash.Substring(0, 12).ToLower() } catch { }
+    return 'v{0} (sha256 {1})' -f $script:InstallerVersion, $hash
+}
+
 function Show-Header {
     Write-Host ('=' * 74) -ForegroundColor Cyan
     Write-Host '            STRIIM  -  Install-Striim.ps1  Setup & Maintenance Wizard' -ForegroundColor White
+    Write-Host ('            Installer {0}' -f (Get-InstallerIdentity)) -ForegroundColor Gray
     Write-Host ('=' * 74) -ForegroundColor Cyan
     Write-Host ''
 }
@@ -1058,21 +1076,65 @@ function Show-SystemSnapshot {
     }
 }
 
-function Test-RemoteUrlExists {
-    # HTTP HEAD - typo'd versions fail in ~1 second, not after a 10-minute download.
+function Get-RemoteUrlStatus {
+    # Does a release URL exist? Returns Exists = $true / $false / $null (could not tell) plus a Detail
+    # for the message. Typo'd versions fail in about a second, not after a 10-minute download.
+    #
+    # The old check was one .NET HEAD request whose every failure - TLS handshake, proxy, timeout,
+    # a server that rejects HEAD - came back as $false, so the user was told the version might not
+    # exist when the real problem was the check itself. Now: curl.exe first (Schannel, honours the
+    # same settings as the actual download), then HttpClient; HEAD first, then a 1-byte ranged GET
+    # when HEAD is refused; and a network failure is reported as such, not as 'not found'.
     param([Parameter(Mandatory)][string]$Uri)
-    $client = $null
-    try {
-        $client = New-Object System.Net.Http.HttpClient
-        $client.Timeout = [TimeSpan]::FromSeconds(15)
-        $request = New-Object System.Net.Http.HttpRequestMessage ([System.Net.Http.HttpMethod]::Head, $Uri)
-        $response = $client.SendAsync($request).Result
-        return [bool]$response.IsSuccessStatusCode
-    } catch {
-        return $false
-    } finally {
-        if ($client) { $client.Dispose() }
+    $codes = New-Object System.Collections.ArrayList
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        $old = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            foreach ($mode in @('head', 'range')) {
+                $curlArgs = @('--location', '--silent', '--max-time', '15', '--output', 'NUL', '--write-out', '%{http_code}')
+                $curlArgs += if ($mode -eq 'head') { @('--head') } else { @('--range', '0-0') }
+                $out = (& $curl.Source @curlArgs $Uri 2>$null | Out-String).Trim()
+                $code = 0
+                [void][int]::TryParse($out, [ref]$code)
+                if ($code -eq 0) {
+                    return [pscustomobject]@{ Exists = $null; Detail = "could not connect (curl exit $LASTEXITCODE)" }
+                }
+                [void]$codes.Add($code)
+                if ($code -ge 200 -and $code -lt 300) { return [pscustomobject]@{ Exists = $true; Detail = "HTTP $code" } }
+                if ($code -eq 404) { return [pscustomobject]@{ Exists = $false; Detail = 'HTTP 404' } }
+                # 403/405 etc. on HEAD: some servers refuse HEAD - retry as a ranged GET.
+            }
+        } finally {
+            $ErrorActionPreference = $old
+        }
+    } else {
+        $client = $null
+        try {
+            $client = New-Object System.Net.Http.HttpClient
+            $client.Timeout = [TimeSpan]::FromSeconds(15)
+            foreach ($mode in @('head', 'range')) {
+                $method = if ($mode -eq 'head') { [System.Net.Http.HttpMethod]::Head } else { [System.Net.Http.HttpMethod]::Get }
+                $request = New-Object System.Net.Http.HttpRequestMessage ($method, $Uri)
+                if ($mode -eq 'range') { $request.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue (0, 0) }
+                $response = $client.SendAsync($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
+                $code = [int]$response.StatusCode
+                $response.Dispose()
+                [void]$codes.Add($code)
+                if ($code -ge 200 -and $code -lt 300) { return [pscustomobject]@{ Exists = $true; Detail = "HTTP $code" } }
+                if ($code -eq 404) { return [pscustomobject]@{ Exists = $false; Detail = 'HTTP 404' } }
+            }
+        } catch {
+            $e = $_.Exception
+            while ($e.InnerException) { $e = $e.InnerException }
+            return [pscustomobject]@{ Exists = $null; Detail = "could not connect ($($e.Message))" }
+        } finally {
+            if ($client) { $client.Dispose() }
+        }
     }
+    # Only non-404 errors seen (e.g. 403 from a storage bucket for a missing key, or a proxy block).
+    return [pscustomobject]@{ Exists = $null; Detail = "server answered HTTP $(@($codes) -join ', ')" }
 }
 
 function Read-StriimVersion {
@@ -1099,13 +1161,22 @@ function Read-StriimVersion {
         }
         $mainEntry = $script:AllDownloads | Where-Object { $_.Category -eq 'MainInstaller' -and $_.NodeType -eq $NodeType } | Select-Object -First 1
         $resolved = Resolve-ManifestEntry -Entry $mainEntry -TargetVersion $raw
-        Write-Log -Level Info -Message "Validating release URL: $($resolved.Url)"
-        if (Test-RemoteUrlExists -Uri $resolved.Url) {
-            Write-Log -Level Success -Message "Version $raw confirmed on the release server."
+        Write-Log -Level Info -Message "Checking the release server: $($resolved.Url)"
+        $status = Get-RemoteUrlStatus -Uri $resolved.Url
+        if ($status.Exists -eq $true) {
+            Write-Log -Level Success -Message "Version $raw is available on the release server."
             return $raw
         }
-        Write-Log -Level Warn -Message "Could not confirm $raw on the release server (typo, unreleased version, or no internet)."
-        if (Confirm-UserChoice -Prompt 'Use this version anyway (e.g. offline with a pre-staged downloads\ bundle)?' -DefaultChoice 'n') {
+        if ($status.Exists -eq $false) {
+            Write-Log -Level Warn -Message "Striim $raw was not found on the release server ($($status.Detail)). Check the version number."
+            if (Confirm-UserChoice -Prompt 'Use this version anyway (only if you have a pre-staged downloads\ bundle)?' -DefaultChoice 'n') {
+                return $raw
+            }
+            continue
+        }
+        # Could not tell. Not evidence that the version is wrong, so default to continuing.
+        Write-Log -Level Warn -Message "Could not check $raw against the release server: $($status.Detail). The download step will show whether it exists."
+        if (Confirm-UserChoice -Prompt "Continue with $raw?" -DefaultChoice 'y') {
             return $raw
         }
     }
@@ -1215,12 +1286,23 @@ function Test-ClusterReachability {
 function Read-ClusterSettings {
     # Optional -Defaults (from a prior config backup or the live config) prefill the
     # prompts; Enter accepts the bracketed value, typing replaces it.
-    param([object]$Defaults = $null)
+    param([object]$Defaults = $null, [ValidateSet('A', 'N')][string]$NodeType = 'A')
     $defCluster = if ($Defaults) { [string]$Defaults.ClusterName } else { '' }
     $defServer  = if ($Defaults) { [string]$Defaults.ServerAddress } else { '' }
     $defHttps   = if ($Defaults -and -not $Defaults.HttpsEnabled) { 'n' } else { 'y' }
     $clusterName = ''
     while ([string]::IsNullOrWhiteSpace($clusterName)) { $clusterName = Read-PromptWithDefault -Prompt 'Cluster name' -Default $defCluster }
+    if ($NodeType -eq 'N') {
+        # A Node IS the cluster member: there is no remote server to name and nothing listening yet,
+        # so the server-address/port/HTTPS questions and the reachability probe are Agent-only.
+        # Asking them here produced a guaranteed 'port 9081 unreachable' warning on every fresh Node
+        # install, and Write-AgentConfig never wrote the answers to startUp.properties anyway.
+        return [pscustomobject]@{
+            ClusterName = $clusterName.Trim(); ServerAddress = ''; HttpsEnabled = $true; AuthPort = 9081
+            HttpPort = ''; HttpsPort = ''; HazelcastPort = ''; SmartRouting = 'true'
+            Reachable = $true   # nothing to probe - see above
+        }
+    }
     $serverAddress = ''
     while ([string]::IsNullOrWhiteSpace($serverAddress)) { $serverAddress = Read-PromptWithDefault -Prompt 'Striim server node address (hostname or IP)' -Default $defServer }
     $https = Confirm-UserChoice -Prompt 'Is HTTPS enabled on the cluster?' -DefaultChoice $defHttps
@@ -1432,7 +1514,7 @@ function Read-InstallInterview {
     $restoreBackup = Select-StriimConfigBackup -NodeType $nodeType
     $backupDefaults = $null
     if ($restoreBackup) { $backupDefaults = Get-BackupConfigDefaults -ConfigPath $restoreBackup.ConfigPath -NodeType $nodeType }
-    $cluster = Read-ClusterSettings -Defaults $backupDefaults
+    $cluster = Read-ClusterSettings -Defaults $backupDefaults -NodeType $nodeType
     # The keystore is bound to its cluster: restore it only while the cluster name still matches.
     $restoreKeystore = $false
     if ($restoreBackup -and $restoreBackup.HasKeystore) {
@@ -1579,7 +1661,11 @@ function New-InstallPlan {
         if ($Interview.IntegratedSecurity) { & $add "Place sqljdbc_auth.dll into C:\Windows\System32" }
         & $add "Add $($Interview.InstallPath)\lib to the system PATH"
         $httpsLabel = if ($Interview.HttpsEnabled) { 'HTTPS' } else { 'HTTP' }
-        & $add "Write $($artifacts.ConfigFile) (cluster=$($Interview.ClusterName), server=$($Interview.ServerAddress), $httpsLabel)"
+        if ($Interview.NodeType -eq 'A') {
+            & $add "Write $($artifacts.ConfigFile) (cluster=$($Interview.ClusterName), server=$($Interview.ServerAddress), $httpsLabel)"
+        } else {
+            & $add "Write $($artifacts.ConfigFile) (cluster=$($Interview.ClusterName), licence details)"
+        }
         if ($Interview.RestoreFrom) {
             $restoreWhat = if ($Interview.RestoreKeystore) { 'keystore, log4j config, and non-default jars' } else { 'log4j config and non-default jars' }
             & $add "Restore $restoreWhat from $($Interview.RestoreFrom)"
@@ -1603,7 +1689,8 @@ function New-InstallPlan {
         & $add "Restart '$($artifacts.ServiceName)' service if registered"
     }
 
-    if (-not $Interview.ClusterReachable) {
+    # Agent only: a Node is the cluster, and is not running yet at plan time.
+    if ($Interview.NodeType -eq 'A' -and -not $Interview.ClusterReachable) {
         [void]$warnings.Add("cluster auth port $($Interview.AuthPort) on $($Interview.ServerAddress) was unreachable from this host")
     }
     if ($Interview.IntegratedSecurity) {
@@ -3150,9 +3237,12 @@ function Get-VerifySteps {
     [void]$steps.Add((New-InstallStep -Name "Required config props non-empty in $($artifacts.ConfigFile)" -Test {
         Test-AgentConfigWritten -Plan $Plan
     }.GetNewClosure()))
-    [void]$steps.Add((New-InstallStep -Name "Cluster auth port $($iv.AuthPort) reachable" -Test {
-        Test-ClusterReachability -ServerAddress $iv.ServerAddress -Port $iv.AuthPort
-    }.GetNewClosure()))
+    if ($iv.NodeType -eq 'A') {
+        # Agent only: a freshly installed Node is not started yet, so its own port always fails here.
+        [void]$steps.Add((New-InstallStep -Name "Cluster auth port $($iv.AuthPort) reachable" -Test {
+            Test-ClusterReachability -ServerAddress $iv.ServerAddress -Port $iv.AuthPort
+        }.GetNewClosure()))
+    }
     [void]$steps.Add((New-InstallStep -Name 'Install drive has >= 10% free disk' -Test {
         $letter = $iv.InstallPath.Substring(0, 1).ToUpper()
         $drive = Get-DriveTable | Where-Object { $_.Drive -ieq "${letter}:" } | Select-Object -First 1
@@ -4544,6 +4634,7 @@ function Invoke-PlanExecution {
         # The elevated process inherits the launching shell's environment, which can predate a machine-wide
         # Java install (JAVA_HOME/PATH). The Java probes and yajsw's installer JVM read that environment.
         Update-SessionEnvironment
+        Write-Log -Level Info -Message "Installer $(Get-InstallerIdentity) - $($script:ScriptPath)"
         # Echo interview answers into the transcript - passwords excluded by construction.
         Write-Log -Level Info -Message ("Plan: mode={0} version={1} path={2} cluster={3} server={4}:{5} service={6} integratedSecurity={7} drivers=[{8}]" -f `
             $Plan.Mode, $iv.Version, $iv.InstallPath, $iv.ClusterName, $iv.ServerAddress, $iv.AuthPort, $iv.InstallService, $iv.IntegratedSecurity, (@($iv.Drivers | ForEach-Object { $_.Key }) -join ','))
