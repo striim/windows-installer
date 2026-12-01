@@ -712,6 +712,7 @@ function Get-ProfileArtifacts {
             # backup enumerate.
             KeystoreFiles = @('conf\aks.jks', 'conf\aks.p12')
             ServiceSetupScript = 'setupWindowsAgent.ps1'; ServiceConfigDir = 'conf\windowsAgent'
+            CompanionServiceNames = @()
             DefaultSubPath = 'striim\Agent'
         }
     }
@@ -722,6 +723,10 @@ function Get-ProfileArtifacts {
         JksFile = 'conf\sks.jks'; PwdFile = 'conf\sksKey.pwd'; KeystoreScript = 'bin\sksConfig.bat'
         KeystoreFiles = @('conf\sks.jks', 'conf\sks.p12')
         ServiceSetupScript = 'setupWindowsService.ps1'; ServiceConfigDir = 'conf\windowsService'
+        # setupWindowsService.ps1 registers a second yajsw service, 'Derby' (the metadata repository),
+        # and makes 'Striim' depend on it. Stop/deregister must handle it too, or an uninstall leaves
+        # an orphaned Derby service pointing at a deleted directory.
+        CompanionServiceNames = @('Derby')
         DefaultSubPath = 'striim'
     }
 }
@@ -1455,6 +1460,7 @@ function Read-InstallInterview {
     }
     $installService = Confirm-UserChoice -Prompt 'Register Striim as a Windows service?' -DefaultChoice 'y'
     $keystorePassword = $null; $sysPassword = $null; $adminPassword = $null
+    $mdrType = $null; $mdrPassword = $null
     if ($restoreKeystore) {
         Write-Log -Level Info -Message 'Keystore will be restored from the backup - skipping the keystore password prompts.'
     } else {
@@ -1462,8 +1468,22 @@ function Read-InstallInterview {
         $keystorePassword = Read-OptionalSecurePassword -Prompt "$(if ($nodeType -eq 'N') { 'Node' } else { 'Agent' }) keystore password"
         $sysPassword = Read-OptionalSecurePassword -Prompt "Cluster 'sys' user password"
         # sksConfig.bat (Node) also sets the 'admin' user's password; aksConfig.bat (Agent) has no such option.
-        if ($nodeType -eq 'N') { $adminPassword = Read-OptionalSecurePassword -Prompt "Cluster 'admin' user password" }
-        foreach ($sec in @($keystorePassword, $sysPassword, $adminPassword)) {
+        if ($nodeType -eq 'N') {
+            $adminPassword = Read-OptionalSecurePassword -Prompt "Cluster 'admin' user password"
+            # sksConfig also stores the metadata repository (MDR) credentials, and aborts with
+            # 'Unsupported MDR type: "' when it is given no type - after it has already written
+            # sks.p12/sksKey.pwd, so the keystore looks present but is incomplete. Flags verified
+            # in sksConfig.bat (5.4.4.0): -t MDR Type, -p MDR Password. Both are needed for the
+            # non-interactive run - see Test-KeystorePasswordsProvided.
+            $mdrType = Show-PickList -Title 'Metadata repository (MDR) type:' -Items @('Derby', 'Oracle', 'Postgres') -DisplayWith {
+                param($i) if ($i -eq 'Derby') { 'Derby (bundled with the Node - default)' } else { $i }
+            }
+            if ($mdrType -eq 'Oracle') {
+                Write-Log -Level Warn -Message 'Oracle MDR over SSL (sksConfig -l/-e/-r) is not handled by this wizard. If your Oracle MDR needs SSL, skip the MDR password below and run the keystore script yourself at the end.'
+            }
+            $mdrPassword = Read-OptionalSecurePassword -Prompt "MDR ($mdrType) database password"
+        }
+        foreach ($sec in @($keystorePassword, $sysPassword, $adminPassword, $mdrPassword)) {
             if ($sec -and -not (Test-CmdSafeSecret -Secure $sec)) {
                 Write-Log -Level Warn -Message 'A keystore password contains characters that cannot be passed safely on the command line (allowed: letters, digits and @#$*_+-[]{}:./?~). Keystore generation will be deferred: run the keystore script yourself at the end.'
                 break
@@ -1497,6 +1517,8 @@ function Read-InstallInterview {
         KeystorePassword   = $keystorePassword
         SysPassword        = $sysPassword
         AdminPassword      = $adminPassword
+        MdrType            = $mdrType
+        MdrPassword        = $mdrPassword
         RestoreFrom        = $(if ($restoreBackup) { $restoreBackup.Path } else { $null })
         RestoreKeystore    = $restoreKeystore
     }
@@ -1637,6 +1659,9 @@ function ConvertTo-PlanDocument {
     if ($iv.KeystorePassword) { $ksEnc = ConvertFrom-SecureString -SecureString $iv.KeystorePassword }
     if ($iv.SysPassword) { $sysEnc = ConvertFrom-SecureString -SecureString $iv.SysPassword }
     if ($iv.PSObject.Properties['AdminPassword'] -and $iv.AdminPassword) { $adminEnc = ConvertFrom-SecureString -SecureString $iv.AdminPassword }
+    $mdrEnc = $null
+    if ($iv.PSObject.Properties['MdrPassword'] -and $iv.MdrPassword) { $mdrEnc = ConvertFrom-SecureString -SecureString $iv.MdrPassword }
+    $mdrTypeDoc = if ($iv.PSObject.Properties['MdrType']) { $iv.MdrType } else { $null }
     $interviewDoc = [pscustomobject]@{
         NodeType = $iv.NodeType; Version = $iv.Version; InstallPath = $iv.InstallPath
         ClusterName = $iv.ClusterName; ServerAddress = $iv.ServerAddress
@@ -1644,6 +1669,7 @@ function ConvertTo-PlanDocument {
         NodeLicense = $iv.NodeLicense; MemMax = $iv.MemMax; MemMin = $iv.MemMin; IntegratedSecurity = $iv.IntegratedSecurity
         Drivers = @($iv.Drivers); InstallService = $iv.InstallService
         KeystorePasswordEnc = $ksEnc; SysPasswordEnc = $sysEnc; AdminPasswordEnc = $adminEnc
+        MdrType = $mdrTypeDoc; MdrPasswordEnc = $mdrEnc
         RestoreFrom = $iv.RestoreFrom; RestoreKeystore = [bool]$iv.RestoreKeystore
     }
     $uninstallDoc = if ($Plan.PSObject.Properties['Uninstall']) { $Plan.Uninstall } else { $null }
@@ -1663,6 +1689,9 @@ function ConvertFrom-PlanDocument {
     if ($iv.KeystorePasswordEnc) { $ks = ConvertTo-SecureString -String $iv.KeystorePasswordEnc }
     if ($iv.SysPasswordEnc) { $sys = ConvertTo-SecureString -String $iv.SysPasswordEnc }
     if ($iv.PSObject.Properties['AdminPasswordEnc'] -and $iv.AdminPasswordEnc) { $admin = ConvertTo-SecureString -String $iv.AdminPasswordEnc }
+    $mdr = $null
+    if ($iv.PSObject.Properties['MdrPasswordEnc'] -and $iv.MdrPasswordEnc) { $mdr = ConvertTo-SecureString -String $iv.MdrPasswordEnc }
+    $mdrTypeValue = if ($iv.PSObject.Properties['MdrType']) { $iv.MdrType } else { $null }
     $interview = [pscustomobject]@{
         NodeType = $iv.NodeType; Version = $iv.Version; InstallPath = $iv.InstallPath
         ClusterName = $iv.ClusterName; ServerAddress = $iv.ServerAddress
@@ -1670,6 +1699,7 @@ function ConvertFrom-PlanDocument {
         NodeLicense = $iv.NodeLicense; MemMax = $iv.MemMax; MemMin = $iv.MemMin; IntegratedSecurity = [bool]$iv.IntegratedSecurity
         Drivers = @($iv.Drivers); InstallService = [bool]$iv.InstallService
         KeystorePassword = $ks; SysPassword = $sys; AdminPassword = $admin
+        MdrType = $mdrTypeValue; MdrPassword = $mdr
         RestoreFrom = $iv.RestoreFrom; RestoreKeystore = [bool]$iv.RestoreKeystore
     }
     $uninstall = if ($Document.PSObject.Properties['Uninstall']) { $Document.Uninstall } else { $null }
@@ -1955,21 +1985,64 @@ function Install-OleDbDriver {
     if ($meaning.Result -eq 'PassWithWarning') { Write-Log -Level Warn -Message "OLE DB Driver: $($meaning.Message). $($meaning.Hint)" }
 }
 
+function Merge-DirectoryTree {
+    # Move everything under $Source into $Destination, merging into directories that already exist
+    # and replacing files that already exist. Move-Item alone cannot do this: moving a directory onto
+    # an existing one throws 'Cannot create a file when that file already exists', -Force or not.
+    param(
+        [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][string]$Destination
+    )
+    if (-not (Test-Path -LiteralPath $Destination)) { New-Item -ItemType Directory -Force -Path $Destination | Out-Null }
+    foreach ($item in @(Get-ChildItem -LiteralPath $Source -Force)) {
+        $target = Join-Path $Destination $item.Name
+        if ($item.PSIsContainer) {
+            if (Test-Path -LiteralPath $target -PathType Container) {
+                Merge-DirectoryTree -Source $item.FullName -Destination $target
+                continue
+            }
+            if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+        } else {
+            if (Test-Path -LiteralPath $target -PathType Container) {
+                throw "Cannot place file '$($item.Name)': a directory of that name already exists at $target."
+            }
+            if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+        }
+        Move-Item -LiteralPath $item.FullName -Destination $target
+    }
+}
+
 function Expand-StriimArchive {
-    # Striim zips wrap everything in one top-level folder - flatten it. Preserved names
-    # (downloads\, logs\) and loose files (this script, plan file) are never clobbered away.
+    # Striim zips wrap everything in one top-level folder - flatten it into Destination.
+    #
+    # Extracts into a private staging folder, then MERGES into Destination. The old version
+    # extracted straight into Destination and flattened with Move-Item, which cannot merge
+    # directories, so any top-level name already present in Destination aborted the step with
+    # 'Cannot create a file when that file already exists'. Destination is never empty here:
+    # Start-InstallTranscript has already created logs\ (and is writing to it), and the Node zip
+    # ships its own logs\ - so every fresh Node install failed at Extract. The half-moved tree also
+    # made Retry dangerous: the next pass saw several top-level folders, skipped flattening, and the
+    # step's Test then passed on an install with half its folders still nested. Staging makes every
+    # pass start clean; existing files (downloads\, logs\, this script, the plan file) are left alone
+    # unless the zip carries the same name.
     param(
         [Parameter(Mandatory)][string]$ZipPath,
-        [Parameter(Mandatory)][string]$Destination,
-        [string[]]$PreserveNames = @('downloads', 'logs')
+        [Parameter(Mandatory)][string]$Destination
     )
     if (-not (Test-Path $Destination)) { New-Item -ItemType Directory -Force -Path $Destination | Out-Null }
-    Expand-Archive -Path $ZipPath -DestinationPath $Destination -Force
-    $subDirs = @(Get-ChildItem -Path $Destination -Directory -Force | Where-Object { $PreserveNames -notcontains $_.Name })
-    if ($subDirs.Count -eq 1) {
-        $nested = $subDirs[0]
-        Get-ChildItem -Path $nested.FullName -Force | Move-Item -Destination $Destination -Force
-        Remove-Item -Path $nested.FullName -Force
+    # Inside Destination: same volume (so the merge is a rename, not a copy) and known writable.
+    $staging = Join-Path $Destination ('.extract-{0}' -f [guid]::NewGuid().ToString('N'))
+    try {
+        Expand-Archive -Path $ZipPath -DestinationPath $staging -Force
+        $topDirs = @(Get-ChildItem -LiteralPath $staging -Directory -Force)
+        if ($topDirs.Count -eq 1) {
+            Merge-DirectoryTree -Source $topDirs[0].FullName -Destination $Destination
+            Remove-Item -LiteralPath $topDirs[0].FullName -Recurse -Force
+        }
+        # Loose top-level files (and everything, when the zip is not wrapped in one folder).
+        Merge-DirectoryTree -Source $staging -Destination $Destination
+    } finally {
+        if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
@@ -2550,7 +2623,7 @@ function Install-StriimService {
     $serviceConfigDir = Join-Path $iv.InstallPath $artifacts.ServiceConfigDir
     if (Test-Path $serviceConfigDir) { Remove-Item -Path $serviceConfigDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $serviceConfigDir | Out-Null
-    Expand-StriimArchive -ZipPath $zipPath -Destination $serviceConfigDir -PreserveNames @()
+    Expand-StriimArchive -ZipPath $zipPath -Destination $serviceConfigDir
     $setupScript = Join-Path $serviceConfigDir $artifacts.ServiceSetupScript
     if (-not (Test-Path $setupScript)) { throw "Setup script $($artifacts.ServiceSetupScript) not found after extraction." }
     $javaExe = Get-Java17ExePath
@@ -2638,7 +2711,7 @@ function Test-CmdSafeSecret {
 function Test-KeystorePasswordsProvided {
     # Non-interactive keystore generation needs every password the profile's script takes, each
     # cmd-safe (Test-CmdSafeSecret): Agent aksConfig.bat: keystore + sys. Node sksConfig.bat:
-    # keystore + sys + admin. False means the keystore step is deferred to the interactive script -
+    # keystore + sys + admin + MDR type + MDR password. False means the keystore step is deferred to the interactive script -
     # the plan card, the step and Invoke-KeystoreConfig all decide with this one function.
     param([Parameter(Mandatory)][object]$Interview)
     if (-not ($Interview.KeystorePassword -and $Interview.SysPassword)) { return $false }
@@ -2646,9 +2719,35 @@ function Test-KeystorePasswordsProvided {
     if ($Interview.NodeType -eq 'N') {
         if (-not ($Interview.PSObject.Properties['AdminPassword'] -and $Interview.AdminPassword)) { return $false }
         $secrets += $Interview.AdminPassword
+        if (-not ($Interview.PSObject.Properties['MdrType'] -and $Interview.MdrType)) { return $false }
+        # Required, not optional: sksConfig.bat initialises every option as SET X="" and forwards it
+        # as -D...="%X%", so an omitted flag reaches Java as a literal '"' rather than as 'unset'.
+        # That is exactly the 'Unsupported MDR type: "' abort - and an omitted -p would store '"' as
+        # the MDR password. Without one, defer to the interactive script instead of guessing.
+        if (-not ($Interview.PSObject.Properties['MdrPassword'] -and $Interview.MdrPassword)) { return $false }
+        $secrets += $Interview.MdrPassword
     }
     foreach ($sec in $secrets) { if (-not (Test-CmdSafeSecret -Secure $sec)) { return $false } }
     return $true
+}
+
+function Invoke-CmdCapture {
+    # Run a cmd.exe command line, echo its output (so the transcript keeps it) and return the lines.
+    # EAP is relaxed for the call: under 'Stop', a 2>&1 merge on Windows PowerShell 5.1 turns the
+    # first stderr line into a terminating NativeCommandError (see Get-JavaVersionProbeOutput).
+    # $LASTEXITCODE is left as cmd.exe set it.
+    param([Parameter(Mandatory)][string]$CommandLine)
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $lines = @(& cmd.exe /c $CommandLine 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
+        })
+    } finally {
+        $ErrorActionPreference = $old
+    }
+    foreach ($l in $lines) { Write-Host $l }
+    return , $lines
 }
 
 function Invoke-KeystoreConfig {
@@ -2687,6 +2786,10 @@ function Invoke-KeystoreConfig {
             $ksPlain = ConvertTo-PlainText -Secure $iv.KeystorePassword
             $sysPlain = ConvertTo-PlainText -Secure $iv.SysPassword
             $adminPlain = if ($iv.NodeType -eq 'N') { ConvertTo-PlainText -Secure $iv.AdminPassword } else { $null }
+            $mdrPlain = if ($iv.NodeType -eq 'N' -and $iv.PSObject.Properties['MdrPassword'] -and $iv.MdrPassword) { ConvertTo-PlainText -Secure $iv.MdrPassword } else { $null }
+            # Snapshot which keystore files already exist, so a failed run removes only what IT wrote.
+            $preExisting = @(@(@($artifacts.KeystoreFiles) + $artifacts.PwdFile) | Where-Object { Test-Path (Join-Path $iv.InstallPath $_) })
+            $ksOutput = @()
             try {
                 # aksConfig.bat takes flagged arguments only - its :PROCESSARGS loop reads
                 # option/value pairs and rejects anything that is not -h/-?/-p/-k:
@@ -2701,14 +2804,31 @@ function Invoke-KeystoreConfig {
                 #
                 # The Node's sksConfig.bat uses different letters: -s is the sys password and -p is the
                 # MDR (metadata repository) password, so the Agent's '-p sys' would set the wrong one.
-                #   Usage: "sksConfig.bat" [-a Admin Password] [-s Sys Password] [-k KeyStore Password] ...
+                # Full Node usage (sksConfig.bat line 48, 5.4.4.0):
+                #   [-a Admin] [-u SaaSAdmin] [-s Sys] [-t MDR Type] [-p MDR Password] [-m Metering]
+                #   [-k KeyStore] [-l Oracle MDR SSL] [-e Oracle MDR KeyStore] [-r Oracle MDR TrustStore]
+                #   [-v true activate admin] [-x HttpsKeystore] [-y HttpsKeystoreManager]
+                # -t is required: without it the script writes the keystore, then aborts with
+                # 'Unsupported MDR type: "' and still exits 0.
                 if ($iv.NodeType -eq 'N') {
-                    & cmd.exe /c "`"$batPath`" -k `"$ksPlain`" -s `"$sysPlain`" -a `"$adminPlain`""
+                    $cmdLine = "`"$batPath`" -k `"$ksPlain`" -s `"$sysPlain`" -a `"$adminPlain`" -t `"$($iv.MdrType)`""
+                    $cmdLine += " -p `"$mdrPlain`""   # always present: Test-KeystorePasswordsProvided requires it
                 } else {
-                    & cmd.exe /c "`"$batPath`" -k `"$ksPlain`" -p `"$sysPlain`""
+                    $cmdLine = "`"$batPath`" -k `"$ksPlain`" -p `"$sysPlain`""
                 }
+                $ksOutput = Invoke-CmdCapture -CommandLine $cmdLine
             } finally {
-                $ksPlain = $null; $sysPlain = $null; $adminPlain = $null
+                $ksPlain = $null; $sysPlain = $null; $adminPlain = $null; $mdrPlain = $null; $cmdLine = $null
+            }
+            # The keystore scripts exit 0 even when they abort, so read what they said. Remove any
+            # keystore file this run created: a half-written sks.p12 would otherwise satisfy the
+            # step's Test on the next run and the failure would be hidden for good.
+            $failLine = @($ksOutput | Where-Object { $_ -match '(?i)\baborting\b|^\s*Usage:|Invalid Option' }) | Select-Object -First 1
+            if ($failLine) {
+                foreach ($rel in @(@($artifacts.KeystoreFiles) + $artifacts.PwdFile)) {
+                    if ($preExisting -notcontains $rel) { Remove-Item -LiteralPath (Join-Path $iv.InstallPath $rel) -Force -ErrorAction SilentlyContinue }
+                }
+                throw "Keystore script reported a failure: '$($failLine.Trim())'. Partial keystore files from this attempt were removed."
             }
         } else {
             Write-Log -Level Info -Message 'One final step needs your input: keystore configuration.'
@@ -3111,7 +3231,7 @@ function Show-NextSteps {
         Write-Host ("    cd `"{0}`"" -f $Plan.Interview.InstallPath)
         Write-Host ("    `"{0}`"" -f $ksBat)
         Write-Host ''
-        $pwList = if ($Plan.Interview.NodeType -eq 'N') { "the keystore password and the cluster 'sys' and 'admin' passwords" } else { "the keystore password and the cluster 'sys' password" }
+        $pwList = if ($Plan.Interview.NodeType -eq 'N') { "the keystore password, the cluster 'sys' and 'admin' passwords, and the metadata repository (MDR) type - Derby, Oracle or Postgres - and its password" } else { "the keystore password and the cluster 'sys' password" }
         Write-Host ("  It will prompt for {0}, then" -f $pwList)
         Write-Host ("  create {0} and {1}." -f $ksArtifacts.JksFile, $ksArtifacts.PwdFile)
         Write-Host ("  The service will not start until those files exist.") -ForegroundColor Yellow
@@ -3144,12 +3264,13 @@ function Show-NextSteps {
 # wrapper.conf (the yajsw Windows-service JVM-arg file) silently overrides agent.conf at JVM start.
 # This region gives a unified read/write view over both files so the wizard can keep them in lockstep.
 
-# EXPECTED locations, not verified at runtime - treated as a fast-path hint only. The Node path is an
-# UNVERIFIED placeholder; Resolve-WrapperConfPath falls back to a -Recurse search if the hint misses.
+# EXPECTED locations, not verified at runtime - treated as a fast-path hint only.
+# Resolve-WrapperConfPath falls back to a -Recurse search if the hint misses. The Node hint matters:
+# the setup script leaves the original yajsw\ beside its yajsw_server\ and yajsw_derby\ copies.
 # Verify on a real install: Get-ChildItem -Path <InstallPath> -Recurse -Filter wrapper.conf | % FullName
 $script:WrapperConfRelPaths = @{
     A = 'conf\windowsAgent\yajsw_agent\conf\wrapper.conf'   # VERIFIED (Agent)
-    N = 'conf\windowsService\yajsw\conf\wrapper.conf'        # UNVERIFIED placeholder (Node)
+    N = 'conf\windowsService\yajsw_server\conf\wrapper.conf' # VERIFIED (Node, 5.4.4.0 install log: setup copies yajsw -> yajsw_server + yajsw_derby)
 }
 
 # One row per setting that lives in BOTH files. Kind drives parse/emit:
@@ -3539,6 +3660,8 @@ function ConvertTo-InterviewFromInstall {
         KeystorePassword = $null
         SysPassword = $null
         AdminPassword = $null
+        MdrType = $null
+        MdrPassword = $null
         RestoreFrom = $null
         RestoreKeystore = $false
     }
@@ -3845,19 +3968,28 @@ function Stop-StriimServiceForce {
     param(
         [Parameter(Mandatory)][string]$ServiceName,
         [Parameter(Mandatory)][string]$InstallPath,
+        # When given, this install's companion services (Node: Derby) are stopped too - after the
+        # main service, which depends on them. Without it the wait below would sit out the full
+        # timeout on Derby's still-running JVM and then force-kill it.
+        [ValidateSet('A', 'N')][string]$NodeType,
         [int]$TimeoutSeconds = 30
     )
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-    if ($null -eq $svc) { return }
-    if ($svc.Status -ne 'Stopped') {
+    $companions = if ($NodeType) { @(Get-OwnedCompanionServices -InstallPath $InstallPath -NodeType $NodeType) } else { @() }
+    if ($null -eq $svc -and $companions.Count -eq 0) { return }
+    $toStop = @()
+    if ($svc) { $toStop += $svc.Name }
+    $toStop += @($companions | ForEach-Object { $_.Name })
+    foreach ($name in $toStop) {
+        $s = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if ($null -eq $s -or $s.Status -eq 'Stopped') { continue }
         try {
-            Stop-Service -Name $ServiceName -Force -ErrorAction Stop
-            $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds($TimeoutSeconds))
+            Stop-Service -Name $name -Force -ErrorAction Stop
+            $s.WaitForStatus('Stopped', [TimeSpan]::FromSeconds($TimeoutSeconds))
         } catch {
-            Write-Log -Level Warn -Message "Service '$ServiceName' did not stop within $TimeoutSeconds s - force-killing the wrapper java process."
+            Write-Log -Level Warn -Message "Service '$name' did not stop within $TimeoutSeconds s - force-killing the wrapper java process."
         }
     }
-    $svc.Refresh()
     $escaped = [regex]::Escape($InstallPath)
     $findWrappers = {
         @(Get-CimInstance Win32_Process -Filter "Name = 'java.exe'" -ErrorAction SilentlyContinue |
@@ -3884,7 +4016,92 @@ function Stop-StriimServiceForce {
     Start-Sleep -Seconds 2
 }
 
+function Get-OwnedCompanionServices {
+    # Win32_Service objects for this profile's companion services (Node: Derby) that belong to THIS
+    # installation - their yajsw config lives under its ServiceConfigDir. Another installation's
+    # Derby on the same box is never returned, so it is never stopped or deleted. Ownership is read
+    # from the registered command line, so an orphan whose directory is already gone still matches.
+    param(
+        [Parameter(Mandatory)][string]$InstallPath,
+        [Parameter(Mandatory)][ValidateSet('A', 'N')][string]$NodeType
+    )
+    $artifacts = Get-ProfileArtifacts -NodeType $NodeType
+    $dir = Join-Path $InstallPath $artifacts.ServiceConfigDir
+    $owned = foreach ($n in @($artifacts.CompanionServiceNames)) {
+        $c = Get-StriimServiceCim -ServiceName $n
+        if ($c -and $c.PathName -and (Test-ServiceOwnedBy -PathName $c.PathName -ServiceConfigDir $dir)) { $c }
+    }
+    return @($owned)
+}
+
+function Test-StriimServicesStopped {
+    param(
+        [Parameter(Mandatory)][string]$ServiceName,
+        [Parameter(Mandatory)][string]$InstallPath,
+        [Parameter(Mandatory)][ValidateSet('A', 'N')][string]$NodeType
+    )
+    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -ne 'Stopped') { return $false }
+    return @(Get-OwnedCompanionServices -InstallPath $InstallPath -NodeType $NodeType | Where-Object { $_.State -ne 'Stopped' }).Count -eq 0
+}
+
+function Test-StriimServicesRemoved {
+    # The main service AND this install's companions are gone. Checking the main service alone let an
+    # uninstall report success with Derby still registered.
+    param(
+        [Parameter(Mandatory)][string]$ServiceName,
+        [Parameter(Mandatory)][string]$InstallPath,
+        [Parameter(Mandatory)][ValidateSet('A', 'N')][string]$NodeType
+    )
+    if ($null -ne (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) { return $false }
+    return @(Get-OwnedCompanionServices -InstallPath $InstallPath -NodeType $NodeType).Count -eq 0
+}
+
+function Remove-StriimCompanionServices {
+    # Stop + sc.exe delete each companion service owned by this install. Runs after the main service
+    # is removed: 'Striim' depends on 'Derby', so Derby must outlive it. Also called with no main
+    # service present, which is how an orphan left by an older version of this wizard gets cleaned.
+    param(
+        [Parameter(Mandatory)][string]$InstallPath,
+        [Parameter(Mandatory)][ValidateSet('A', 'N')][string]$NodeType
+    )
+    $artifacts = Get-ProfileArtifacts -NodeType $NodeType
+    foreach ($n in @($artifacts.CompanionServiceNames)) {
+        $c = Get-StriimServiceCim -ServiceName $n
+        if ($c -and -not (@(Get-OwnedCompanionServices -InstallPath $InstallPath -NodeType $NodeType) | Where-Object { $_.Name -eq $c.Name })) {
+            Write-Log -Level Warn -Message "Service '$($c.Name)' exists but belongs to another installation - left in place."
+        }
+    }
+    foreach ($c in @(Get-OwnedCompanionServices -InstallPath $InstallPath -NodeType $NodeType)) {
+        if ($c.State -ne 'Stopped') {
+            try {
+                Stop-Service -Name $c.Name -Force -ErrorAction Stop
+                (Get-Service -Name $c.Name).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+            } catch {
+                Write-Log -Level Warn -Message "Service '$($c.Name)' did not stop cleanly ($($_.Exception.Message)); deleting it anyway."
+            }
+        }
+        & sc.exe delete "$($c.Name)" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "sc.exe delete '$($c.Name)' failed with code $LASTEXITCODE." }
+        $gone = $false
+        for ($i = 0; $i -lt 10; $i++) {
+            if ($null -eq (Get-StriimServiceCim -ServiceName $c.Name)) { $gone = $true; break }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $gone) { throw "Service '$($c.Name)' is still registered after sc.exe delete." }
+        Write-Log -Level Info -Message "Deregistered service '$($c.Name)'."
+    }
+}
+
 function Uninstall-StriimWindowsService {
+    # Deregister the main service, then this install's companions (Node: Derby). Also used by
+    # Install-StriimService before re-registering, so a leftover Derby cannot block a reinstall.
+    param([Parameter(Mandatory)][object]$Plan)
+    Uninstall-StriimMainService -Plan $Plan
+    Remove-StriimCompanionServices -InstallPath $Plan.Interview.InstallPath -NodeType $Plan.Interview.NodeType
+}
+
+function Uninstall-StriimMainService {
     # Spec 2.7 item 4. yajsw bats require cwd = their folder and run via cmd /c (field lore,
     # same pattern as Invoke-KeystoreConfig). Agent: conf\windowsAgent\yajsw_agent\bat\
     # uninstallService.bat; Node: the equivalent under conf\windowsService - found by a
@@ -3911,7 +4128,7 @@ function Uninstall-StriimWindowsService {
         if (Test-Path $zipPath) {
             if (Test-Path $serviceConfigDir) { Remove-Item -Path $serviceConfigDir -Recurse -Force }
             New-Item -ItemType Directory -Force -Path $serviceConfigDir | Out-Null
-            Expand-StriimArchive -ZipPath $zipPath -Destination $serviceConfigDir -PreserveNames @()
+            Expand-StriimArchive -ZipPath $zipPath -Destination $serviceConfigDir
             $bat = Get-ChildItem -Path $serviceConfigDir -Recurse -Filter 'uninstallService.bat' -ErrorAction SilentlyContinue |
                 Select-Object -First 1
         }
@@ -4020,14 +4237,13 @@ function New-UninstallStepList {
     }
 
     [void]$steps.Add((New-InstallStep -Name "Stop '$($artifacts.ServiceName)' service" -Test {
-        $svc = Get-Service -Name $artifacts.ServiceName -ErrorAction SilentlyContinue
-        ($null -eq $svc) -or ($svc.Status -eq 'Stopped')
+        Test-StriimServicesStopped -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath -NodeType $iv.NodeType
     }.GetNewClosure() -Action {
-        Stop-StriimServiceForce -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath
+        Stop-StriimServiceForce -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath -NodeType $iv.NodeType
     }.GetNewClosure()))
 
     [void]$steps.Add((New-InstallStep -Name "Deregister '$($artifacts.ServiceName)' Windows service" -Critical -Test {
-        $null -eq (Get-Service -Name $artifacts.ServiceName -ErrorAction SilentlyContinue)
+        Test-StriimServicesRemoved -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath -NodeType $iv.NodeType
     }.GetNewClosure() -Action {
         Uninstall-StriimWindowsService -Plan $Plan
     }.GetNewClosure()))
@@ -4069,6 +4285,9 @@ function Show-UninstallScopeCard {
     Write-Host ("| UNINSTALL PLAN - Striim {0} {1} at {2}" -f $artifacts.ProfileName, $iv.Version, $iv.InstallPath) -ForegroundColor White
     Write-Host '| Will REMOVE:' -ForegroundColor Red
     Write-Host ("|   - Windows service '{0}' (stopped, then deregistered)" -f $artifacts.ServiceName)
+    foreach ($c in @(Get-OwnedCompanionServices -InstallPath $iv.InstallPath -NodeType $iv.NodeType)) {
+        Write-Host ("|   - Windows service '{0}' ({1} depends on it; stopped, then deregistered)" -f $c.Name, $artifacts.ServiceName)
+    }
     Write-Host (
         "|   - {0} (entire directory: conf\, lib\, bin\, logs\, modules\, downloads\ ...)" -f $iv.InstallPath)
     Write-Host ("|   - {0} entry on the machine PATH" -f $libPath)
@@ -4206,10 +4425,9 @@ function Get-ExecutionSteps {
             # process' and aborts the whole reinstall. The Upgrade path already does this; Reinstall
             # did not, so reinstalling over a running agent could never succeed.
             [void]$steps.Add((New-InstallStep -Name "Stop '$($artifacts.ServiceName)' service before cleaning" -Test {
-                $svc = Get-Service -Name $artifacts.ServiceName -ErrorAction SilentlyContinue
-                ($null -eq $svc) -or ($svc.Status -eq 'Stopped')
+                Test-StriimServicesStopped -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath -NodeType $iv.NodeType
             }.GetNewClosure() -Action {
-                Stop-StriimServiceForce -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath
+                Stop-StriimServiceForce -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath -NodeType $iv.NodeType
             }.GetNewClosure()))
             [void]$steps.Add((New-InstallStep -Name "Clean $($iv.InstallPath) (preserving downloads\ and scripts)" -Critical -Test {
                 -not (Test-StriimInstallDir -Path $iv.InstallPath).IsInstall
@@ -4224,15 +4442,14 @@ function Get-ExecutionSteps {
             # Backup first (Critical - it carries the keystore + jars the restore step copies back).
             foreach ($s in (Get-ConfigBackupSteps -Plan $Plan -Critical)) { [void]$steps.Add($s) }
             [void]$steps.Add((New-InstallStep -Name "Stop '$($artifacts.ServiceName)' service" -Test {
-                $svc = Get-Service -Name $artifacts.ServiceName -ErrorAction SilentlyContinue
-                ($null -eq $svc) -or ($svc.Status -eq 'Stopped')
+                Test-StriimServicesStopped -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath -NodeType $iv.NodeType
             }.GetNewClosure() -Action {
-                Stop-StriimServiceForce -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath
+                Stop-StriimServiceForce -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath -NodeType $iv.NodeType
             }.GetNewClosure()))
             # The yajsw wrapper is version-specific: deregister now, New-ServiceStep re-registers
             # the new version's wrapper later in the install step list.
             [void]$steps.Add((New-InstallStep -Name "Deregister '$($artifacts.ServiceName)' Windows service (old wrapper)" -Critical -Test {
-                $null -eq (Get-Service -Name $artifacts.ServiceName -ErrorAction SilentlyContinue)
+                Test-StriimServicesRemoved -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath -NodeType $iv.NodeType
             }.GetNewClosure() -Action {
                 Uninstall-StriimWindowsService -Plan $Plan
             }.GetNewClosure()))
@@ -4281,10 +4498,9 @@ function Get-ExecutionSteps {
             $steps = New-Object System.Collections.ArrayList
             if ($action -in @('Stop', 'Restart')) {
                 [void]$steps.Add((New-InstallStep -Name "Stop '$($artifacts.ServiceName)' service" -Test {
-                    $svc = Get-Service -Name $artifacts.ServiceName -ErrorAction SilentlyContinue
-                    ($null -eq $svc) -or ($svc.Status -eq 'Stopped')
+                    Test-StriimServicesStopped -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath -NodeType $iv.NodeType
                 }.GetNewClosure() -Action {
-                    Stop-StriimServiceForce -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath
+                    Stop-StriimServiceForce -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath -NodeType $iv.NodeType
                 }.GetNewClosure()))
             }
             if ($action -in @('Start', 'Restart')) {
