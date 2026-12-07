@@ -374,7 +374,7 @@ Give this list to your network/firewall team:
 | Outbound (agent → Striim server) | TCP `9081` (HTTPS) or `9080` (HTTP) | Cluster authentication |
 | Inbound (Striim server → agent) | TCP `5701` | Hazelcast cluster communication |
 | Outbound (agent → Striim server) | TCP `49152–65535` | Ephemeral data ports |
-| Outbound (install time only) | TCP `443` | Downloads: `striim-downloads.striim.com`, `aka.ms`, `go.microsoft.com`, `repo1.maven.org`, `cdn.mysql.com`, `download.oracle.com`, `jdbc.postgresql.org` |
+| Outbound (install time only) | TCP `443` | Downloads: `striim-downloads.striim.com`, `aka.ms`, `go.microsoft.com`, `repo1.maven.org`, `download.oracle.com`, `jdbc.postgresql.org` |
 
 The wizard probes the cluster auth port during the interview **and** again during final verification, so a firewall problem is surfaced immediately rather than as a mysteriously absent agent.
 
