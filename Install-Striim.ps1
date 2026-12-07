@@ -290,7 +290,7 @@ $script:AllDownloads = @(
 
     # JDBC drivers (Agent only)
     [pscustomobject]@{ Name = 'mariadb-java-client-2.4.3.jar';                       Url = 'https://repo1.maven.org/maven2/org/mariadb/jdbc/mariadb-java-client/2.4.3/mariadb-java-client-2.4.3.jar';                       Category = 'Driver'; NodeType = 'A'; TargetFile = $null; MinVersion = '5.0'; MaxVersion = '99.9'; Sha256 = $null }
-    [pscustomobject]@{ Name = 'mysql-connector-j-8.0.30.zip';                        Url = 'https://cdn.mysql.com/archives/mysql-connector-j/mysql-connector-j-8.0.30.zip';                                              Category = 'Driver'; NodeType = 'A'; TargetFile = $null; MinVersion = '5.0'; MaxVersion = '99.9'; Sha256 = $null }
+    [pscustomobject]@{ Name = 'mysql-connector-java-8.0.30.jar';                        Url = 'https://repo1.maven.org/maven2/mysql/mysql-connector-java/8.0.30/mysql-connector-java-8.0.30.jar';                         Category = 'Driver'; NodeType = 'A'; TargetFile = $null; MinVersion = '5.0'; MaxVersion = '99.9'; Sha256 = $null }
     [pscustomobject]@{ Name = 'instantclient-basic-windows.x64-21.6.0.0.0dbru.zip';  Url = 'https://download.oracle.com/otn_software/nt/instantclient/216000/instantclient-basic-windows.x64-21.6.0.0.0dbru.zip';        Category = 'Driver'; NodeType = 'A'; TargetFile = $null; MinVersion = '5.0'; MaxVersion = '99.9'; Sha256 = $null }
     [pscustomobject]@{ Name = 'postgresql-42.2.27.jar';                              Url = 'https://jdbc.postgresql.org/download/postgresql-42.2.27.jar';                                                                 Category = 'Driver'; NodeType = 'A'; TargetFile = $null; MinVersion = '5.0'; MaxVersion = '99.9'; Sha256 = $null }
 
@@ -1252,7 +1252,7 @@ function Read-InstallPath {
 
 $script:JdbcDriverCatalog = @(
     [pscustomobject]@{ Key = 'mariadb';  Label = 'MariaDB (v2.4.3)';                                          Kind = 'Download'; ManifestName = 'mariadb-java-client-2.4.3.jar';                      RequiredFiles = @();                                    PathIsDirectory = $false }
-    [pscustomobject]@{ Key = 'mysql';    Label = 'MySQL / MemSQL (Connector/J 8.0.30)';                       Kind = 'Download'; ManifestName = 'mysql-connector-j-8.0.30.zip';                       RequiredFiles = @();                                    PathIsDirectory = $false }
+    [pscustomobject]@{ Key = 'mysql';    Label = 'MySQL / MemSQL (Connector/J 8.0.30)';                       Kind = 'Download'; ManifestName = 'mysql-connector-java-8.0.30.jar';                       RequiredFiles = @();                                    PathIsDirectory = $false }
     [pscustomobject]@{ Key = 'oracle';   Label = 'Oracle Instant Client (for OJet)';                          Kind = 'Download'; ManifestName = 'instantclient-basic-windows.x64-21.6.0.0.0dbru.zip'; RequiredFiles = @();                                    PathIsDirectory = $false }
     [pscustomobject]@{ Key = 'postgres'; Label = 'PostgreSQL (v42.2.27)';                                     Kind = 'Download'; ManifestName = 'postgresql-42.2.27.jar';                             RequiredFiles = @();                                    PathIsDirectory = $false }
     [pscustomobject]@{ Key = 'nonstop';  Label = 'HP NonStop (manual path to t4sqlmx.jar)';                   Kind = 'Manual';   ManifestName = $null;                                               RequiredFiles = @('t4sqlmx.jar');                       PathIsDirectory = $false }
@@ -3046,15 +3046,7 @@ function Install-JdbcDriver {
             Copy-Item -Path (Join-Path $script:DownloadDir 'postgresql-42.2.27.jar') -Destination $libPath -Force
         }
         'mysql' {
-            # The zip nests the jar: mysql-connector-j-8.0.30\mysql-connector-java-8.0.30.jar
-            $zip = Join-Path $script:DownloadDir 'mysql-connector-j-8.0.30.zip'
-            $temp = Join-Path $script:DownloadDir 'mysql-temp'
-            if (Test-Path $temp) { Remove-Item $temp -Recurse -Force }
-            Expand-Archive -Path $zip -DestinationPath $temp -Force
-            $jar = Join-Path $temp 'mysql-connector-j-8.0.30\mysql-connector-java-8.0.30.jar'
-            if (-not (Test-Path $jar)) { throw 'mysql-connector-java-8.0.30.jar not found inside the connector zip.' }
-            Copy-Item -Path $jar -Destination $libPath -Force
-            Remove-Item $temp -Recurse -Force
+            Copy-Item -Path (Join-Path $script:DownloadDir 'mysql-connector-java-8.0.30.jar') -Destination $libPath -Force
         }
         'oracle' {
             # Instant Client extracts beside the install; NATIVE_LIBS points at the client dir.
