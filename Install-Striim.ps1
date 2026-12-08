@@ -68,7 +68,7 @@ $script:WarningsCollected = New-Object System.Collections.ArrayList
 # Version of THIS installer script. Bump on every change that ships. Shown in the header and the
 # transcript together with a hash of the file actually running, so a stale copy (raw.githubusercontent
 # caches for a few minutes) or a locally edited one is obvious from a screenshot or a log.
-$script:InstallerVersion = '2026.12.01.3'
+$script:InstallerVersion = '2026.12.08.1'
 
 $script:DefaultStriimVersion   = '5.4.0.6'
 $script:MinSupportedVersion    = [version]'5.0'
@@ -1161,6 +1161,11 @@ function Read-StriimVersion {
         }
         $mainEntry = $script:AllDownloads | Where-Object { $_.Category -eq 'MainInstaller' -and $_.NodeType -eq $NodeType } | Select-Object -First 1
         $resolved = Resolve-ManifestEntry -Entry $mainEntry -TargetVersion $raw
+        # Offline bundle: the installer is already staged in downloads\, so there is nothing to check.
+        if (Test-Path -LiteralPath (Join-Path $script:DownloadDir $resolved.Name)) {
+            Write-Log -Level Success -Message "Found $($resolved.Name) in $script:DownloadDir - using the staged download (release server not checked)."
+            return $raw
+        }
         Write-Log -Level Info -Message "Checking the release server: $($resolved.Url)"
         $status = Get-RemoteUrlStatus -Uri $resolved.Url
         if ($status.Exists -eq $true) {
@@ -1176,7 +1181,7 @@ function Read-StriimVersion {
         }
         # Could not tell. Not evidence that the version is wrong, so default to continuing.
         Write-Log -Level Warn -Message "Could not check $raw against the release server: $($status.Detail). The download step will show whether it exists."
-        if (Confirm-UserChoice -Prompt "Continue with $raw?" -DefaultChoice 'y') {
+        if (Confirm-UserChoice -Prompt "Continue with ${raw}?" -DefaultChoice 'y') {
             return $raw
         }
     }
