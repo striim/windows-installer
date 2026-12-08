@@ -61,14 +61,27 @@ try {
     New-Item -ItemType Directory -Force -Path $script:WorkingDir -ErrorAction SilentlyContinue | Out-Null
     $script:WorkingDirFallback = $true
 }
-$script:DownloadDir = Join-Path $script:WorkingDir 'downloads'
+function Resolve-DownloadDir {
+    # Where the bundle lives: <working dir>\downloads, EXCEPT when the working dir is itself an offline
+    # bundle's downloads\ folder - i.e. the script was dropped INSIDE downloads\ rather than beside it.
+    # That layout is easy to produce (copy the script in with the downloaded files) and made the
+    # installer look in downloads\downloads\, find nothing, and try to download everything on a host
+    # with no internet. A folder named 'downloads' holding manifest.json (written by -DownloadOnly) is
+    # accepted as the bundle itself.
+    param([Parameter(Mandatory)][string]$WorkingDir)
+    if ((Split-Path $WorkingDir -Leaf) -ieq 'downloads' -and (Test-Path (Join-Path $WorkingDir 'manifest.json'))) {
+        return $WorkingDir
+    }
+    return (Join-Path $WorkingDir 'downloads')
+}
+$script:DownloadDir = Resolve-DownloadDir -WorkingDir $script:WorkingDir
 $script:TranscriptPath = $null
 $script:WarningsCollected = New-Object System.Collections.ArrayList
 
 # Version of THIS installer script. Bump on every change that ships. Shown in the header and the
 # transcript together with a hash of the file actually running, so a stale copy (raw.githubusercontent
 # caches for a few minutes) or a locally edited one is obvious from a screenshot or a log.
-$script:InstallerVersion = '2026.12.08.1'
+$script:InstallerVersion = '2026.12.08.10'
 
 $script:DefaultStriimVersion   = '5.4.0.6'
 $script:MinSupportedVersion    = [version]'5.0'
@@ -375,10 +388,13 @@ function Invoke-HttpClientDownload {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         $client = New-Object System.Net.Http.HttpClient
         $client.Timeout = [TimeSpan]::FromMinutes(30)
-        $response = $client.GetAsync($Uri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
+        # GetAwaiter().GetResult(), not .Result: a failed .Result surfaced in PowerShell as $null, and the
+        # real cause (e.g. 'host could not be resolved') was replaced by "property 'IsSuccessStatusCode'
+        # cannot be found on this object".
+        $response = $client.GetAsync($Uri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
         if (-not $response.IsSuccessStatusCode) { throw "HTTP $([int]$response.StatusCode) $($response.StatusCode)" }
         $total = $response.Content.Headers.ContentLength
-        $inStream = $response.Content.ReadAsStreamAsync().Result
+        $inStream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
         $outStream = [System.IO.File]::Create($OutFile)
         try {
             $buffer = New-Object byte[] 1048576
@@ -1118,7 +1134,7 @@ function Get-RemoteUrlStatus {
                 $method = if ($mode -eq 'head') { [System.Net.Http.HttpMethod]::Head } else { [System.Net.Http.HttpMethod]::Get }
                 $request = New-Object System.Net.Http.HttpRequestMessage ($method, $Uri)
                 if ($mode -eq 'range') { $request.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue (0, 0) }
-                $response = $client.SendAsync($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
+                $response = $client.SendAsync($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
                 $code = [int]$response.StatusCode
                 $response.Dispose()
                 [void]$codes.Add($code)
@@ -1434,6 +1450,225 @@ function Read-OptionalSecurePassword {
     return $secure
 }
 
+function Get-OptionalProperty {
+    # $Object.$Name, or $null when the object or property is absent (Set-StrictMode-safe).
+    param($Object, [Parameter(Mandatory)][string]$Name)
+    if ($null -ne $Object -and $Object.PSObject.Properties[$Name]) { return $Object.$Name }
+    return $null
+}
+
+function Test-JoinCluster {
+    # True for the 'NEW server joining an EXISTING cluster' profile.
+    param([Parameter(Mandatory)][object]$Interview)
+    return [bool](Get-OptionalProperty $Interview 'JoinCluster')
+}
+
+function Test-NoDerby {
+    # True when the Node's service is (to be) registered WITHOUT the bundled Derby service:
+    # setupWindowsService.ps1 -noderby, as Striim documents for servers added to a cluster.
+    param([Parameter(Mandatory)][object]$Interview)
+    return [bool](Get-OptionalProperty $Interview 'NoDerby')
+}
+
+function Get-DefaultIPv4Address {
+    # This host's primary IPv4 address (the one on the default route), or '' when it cannot be read.
+    try {
+        $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop | Sort-Object RouteMetric | Select-Object -First 1
+        $ip = Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $route.InterfaceIndex -ErrorAction Stop | Select-Object -First 1
+        if ($ip) { return [string]$ip.IPAddress }
+    } catch { }
+    return ''
+}
+
+function Read-JoinClusterInterview {
+    # Interview for installing a NEW Striim Node on this machine and joining it to an existing cluster,
+    # following Striim's 'Adding a server to a cluster in Microsoft Windows':
+    #   - service registered with setupWindowsService.ps1 -noderby (no Derby on added servers)
+    #   - sks.p12 (or sks.jks), sksKey.pwd and startUp.properties copied from the first server; no
+    #     sksConfig run here
+    #   - Interfaces set to this server's IP if it is set; with IsTcpIpCluster=true, this IP added to
+    #     ServerNodeAddress, which must be identical on every server (so the others need the same edit)
+    # The three files are copied at interview time (unelevated) into the working dir: the elevated run
+    # cannot see the user's mapped drives, and an offline host has no other way to reach them.
+    param([string]$SuggestedPath, [string]$SuggestedVersion)
+    $n = Get-ProfileArtifacts -NodeType 'N'
+    Write-Host ''
+    Write-Host ('!' * 74) -ForegroundColor Yellow
+    Write-Host '  ADD A NEW SERVER TO AN EXISTING CLUSTER' -ForegroundColor Yellow
+    Write-Host '  This installs a NEW Striim Node on THIS machine and joins it to a cluster that is'
+    Write-Host '  already running. It does not install anything on, or change, the existing servers -'
+    Write-Host '  if the cluster uses TCP/IP discovery you will be given one line to add on each of them.'
+    Write-Host ''
+    Write-Host '  You need these 3 files from the first server''s striim\conf folder:'
+    Write-Host '    sks.p12 (or sks.jks), sksKey.pwd, startUp.properties'
+    Write-Host '  Copy them to this machine, or use a network path (e.g. \\node1\c$\striim\conf).'
+    Write-Host '  They hold secrets - delete your copies after the install.'
+    Write-Host '  This server must run the same Striim version as the cluster.'
+    Write-Host ('!' * 74) -ForegroundColor Yellow
+    if (-not (Confirm-UserChoice -Prompt 'Create a NEW Node here and join it to an existing cluster?' -DefaultChoice 'y')) { return $null }
+
+    # --- the first server's files ---
+    $staging = Join-Path $script:WorkingDir 'join-cluster'
+    while ($true) {
+        $src = (Read-Host -Prompt 'Folder with sks.p12, sksKey.pwd and startUp.properties (Enter to go back)').Trim().Trim('"')
+        if ([string]::IsNullOrWhiteSpace($src)) {
+            Write-Log -Level Info -Message 'No folder given - back to the profile menu. Get the three files from the first server, then pick option 3 again.'
+            return $null
+        }
+        $ks = @($n.KeystoreFiles | ForEach-Object { Split-Path $_ -Leaf } | Where-Object { Test-Path -LiteralPath (Join-Path $src $_) })
+        $missing = @()
+        if ($ks.Count -eq 0) { $missing += 'sks.p12 (or sks.jks)' }
+        foreach ($f in @((Split-Path $n.PwdFile -Leaf), (Split-Path $n.ConfigFile -Leaf))) {
+            if (-not (Test-Path -LiteralPath (Join-Path $src $f))) { $missing += $f }
+        }
+        if ($missing.Count -eq 0) { break }
+        Write-Log -Level Warn -Message "Not found in ${src}: $($missing -join ', ')."
+    }
+    if (Test-Path $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $staging | Out-Null
+    foreach ($f in @($ks + (Split-Path $n.PwdFile -Leaf) + (Split-Path $n.ConfigFile -Leaf))) {
+        Copy-Item -LiteralPath (Join-Path $src $f) -Destination (Join-Path $staging $f) -Force
+    }
+    Write-Log -Level Info -Message "Copied the cluster's keystore and startUp.properties to $staging (removed once installed)."
+    $srcProps = Join-Path $staging (Split-Path $n.ConfigFile -Leaf)
+    $clusterName = [string](Get-ConfigProperty -ConfigPath $srcProps -PropertyName 'WAClusterName')
+    if ([string]::IsNullOrWhiteSpace($clusterName)) { throw "startUp.properties from $src has no WAClusterName - is it from a configured Striim server?" }
+    $license = [ordered]@{}
+    foreach ($prop in @('CompanyName', 'LicenceKey', 'ProductKey')) {
+        $v = [string](Get-ConfigProperty -ConfigPath $srcProps -PropertyName $prop)
+        if (-not [string]::IsNullOrWhiteSpace($v)) { $license[$prop] = $v }
+    }
+    if (-not $license.Contains('LicenceKey')) {
+        Write-Log -Level Warn -Message 'The copied startUp.properties has no LicenceKey. Striim cannot form a multi-server cluster on a trial licence.'
+    }
+    $mdb = [string](Get-ConfigProperty -ConfigPath $srcProps -PropertyName 'MetadataDb')
+    if ([string]::IsNullOrWhiteSpace($mdb) -or $mdb -ieq 'derby') {
+        Write-Log -Level Warn -Message "The cluster's metadata repository is Derby on the first server. Striim recommends Oracle or PostgreSQL for multi-server clusters, and this server will not run its own Derby. Check that MetaDataRepositoryLocation in startUp.properties points at the first server (not localhost) before starting."
+    } else {
+        Write-Log -Level Info -Message "Cluster '$clusterName' uses a $mdb metadata repository - this server will use the same one. Do NOT re-run the repository SQL scripts."
+    }
+
+    # Files first, so going back from a missing-files prompt loses no other answers.
+    Write-Host "`nEnter the version the existing cluster runs - all servers in a cluster must match." -ForegroundColor Cyan
+    $targetVersion = Read-StriimVersion -NodeType 'N' -SuggestedVersion $SuggestedVersion
+    $installPath = Read-InstallPath -NodeType 'N' -SuggestedPath $SuggestedPath
+
+    # --- this server's address and cluster discovery ---
+    $myIp = ''
+    while ([string]::IsNullOrWhiteSpace($myIp)) { $myIp = (Read-PromptWithDefault -Prompt "This server's IP address (as the other servers reach it)" -Default (Get-DefaultIPv4Address)).Trim() }
+    $setInterfaces = -not [string]::IsNullOrWhiteSpace([string](Get-ConfigProperty -ConfigPath $srcProps -PropertyName 'Interfaces'))
+    $tcp = ([string](Get-ConfigProperty -ConfigPath $srcProps -PropertyName 'IsTcpIpCluster')) -ieq 'true'
+    $existingList = [string](Get-ConfigProperty -ConfigPath $srcProps -PropertyName 'ServerNodeAddress')
+    $newList = ''
+    if ($tcp) {
+        $addrs = @($existingList -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($addrs -notcontains $myIp) { $addrs += $myIp }
+        $newList = $addrs -join ','
+        $others = @($addrs | Where-Object { $_ -ne $myIp })
+        if ($others.Count -gt 0) {
+            if (Test-ClusterReachability -ServerAddress ($others -join ',') -Port 5701) {
+                Write-Log -Level Success -Message 'Cluster port 5701 answers on an existing server.'
+            } else {
+                Write-Log -Level Warn -Message "Cannot reach TCP 5701 on $($others -join ', ') from here. Open 5701 between all servers (both directions) before starting - you can continue anyway."
+            }
+        }
+    } else {
+        Write-Log -Level Info -Message 'The cluster uses multicast discovery (IsTcpIpCluster is not true) - no address list to update.'
+    }
+
+    $memSrc = [string](Get-ConfigProperty -ConfigPath $srcProps -PropertyName 'MEM_MAX')
+    $memDefault = if ($memSrc) { $memSrc } else { Get-DefaultMemMax }
+    $memMax = Read-HeapSizeValue -Prompt 'MEM_MAX max heap for THIS server (default: the first server''s value, else 65% of RAM)' -Default $memDefault
+    $integratedSecurity = Confirm-UserChoice -Prompt 'Use SQL Server Integrated Security (NT auth, places sqljdbc_auth.dll in System32)?' -DefaultChoice 'n'
+    $installService = Confirm-UserChoice -Prompt 'Register Striim as a Windows service (without Derby)?' -DefaultChoice 'y'
+
+    return [pscustomobject]@{
+        NodeType = 'N'; Version = $targetVersion; InstallPath = $installPath
+        ClusterName = $clusterName; ServerAddress = ''; HttpsEnabled = $true; AuthPort = 9081
+        HttpPort = ''; HttpsPort = ''; HazelcastPort = ''; SmartRouting = 'true'; ClusterReachable = $true
+        NodeLicense = $license; MemMax = $memMax
+        MemMin = [string](Get-ConfigProperty -ConfigPath $srcProps -PropertyName 'MEM_MIN')
+        IntegratedSecurity = $integratedSecurity; Drivers = @(); InstallService = $installService
+        KeystorePassword = $null; SysPassword = $null; AdminPassword = $null
+        MdrType = $null; MdrPassword = $null; MdrLocation = $null; MdrDbName = $null; MdrUser = $null
+        RestoreFrom = $null; RestoreKeystore = $false
+        JoinCluster = $true; NoDerby = $true; JoinStagingDir = $staging
+        NodeAddress = $myIp; SetInterfaces = $setInterfaces; IsTcpIpCluster = $tcp; ServerNodeAddress = $newList
+        SourceMetadataDb = $(if ($mdb) { $mdb } else { 'derby' })
+    }
+}
+
+function Get-MdrEndpoint {
+    # Host list + port from a metadata-repository location, for the reachability probe. $null when the
+    # form is not recognised (e.g. an Oracle DESCRIPTION=... URL) - the probe is then skipped.
+    #   Postgres: <host>[,<host>...]:<port>/<database>
+    #   Oracle:   jdbc:oracle:thin:@<host>:<port>/<service>  or  ...@<host>:<port>:<SID>
+    param([Parameter(Mandatory)][string]$MdrType, [AllowEmptyString()][string]$Location)
+    if ([string]::IsNullOrWhiteSpace($Location)) { return $null }
+    if ($MdrType -eq 'Postgres' -and $Location -match '^(?<h>[^:/\s]+):(?<p>\d+)/') {
+        return [pscustomobject]@{ Hosts = $Matches['h']; Port = [int]$Matches['p'] }
+    }
+    if ($MdrType -eq 'Oracle' -and $Location -match '@(?:/{2})?(?<h>[A-Za-z0-9.\-]+):(?<p>\d+)[:/]') {
+        return [pscustomobject]@{ Hosts = $Matches['h']; Port = [int]$Matches['p'] }
+    }
+    return $null
+}
+
+function Read-ExternalMdrSettings {
+    # Connection settings for a metadata repository hosted on Oracle or PostgreSQL. Property names and
+    # value formats are from Striim's 'Configuring Striim's metadata repository' page; they are written
+    # to startUp.properties by Write-AgentConfig. The password is NOT stored here - it goes into the
+    # keystore via sksConfig -p.
+    param([Parameter(Mandatory)][ValidateSet('Oracle', 'Postgres')][string]$MdrType)
+    Write-Host "`n$MdrType metadata repository connection" -ForegroundColor Cyan
+    Write-Host ("  The repository database, user and tables must already exist: run DefineMetadataRepos{0}.sql and" -f $MdrType)
+    Write-Host ("  DefineMeteringRepos{0}.sql (shipped in the Striim conf\ folder) on the database first." -f $MdrType)
+    if ($MdrType -eq 'Postgres') {
+        Write-Host '  Location format: <host>:<port>/<database>, e.g. 192.0.2.100:5432/striimrepo (several hosts: host1,host2:5432/striimrepo)'
+        $pattern = '^[^\s/]+:\d+/\S+$'
+        $defUser = 'striim'
+    } else {
+        Write-Host '  Location format: jdbc:oracle:thin:@<host>:<port>/<service name>  or  jdbc:oracle:thin:@<host>:<port>:<SID>'
+        $pattern = '^jdbc:oracle:thin:@\S+$'
+        $defUser = 'striimrepo'
+    }
+    $location = ''
+    while ($true) {
+        $location = (Read-Host -Prompt 'Repository location (press Enter to skip and configure it after the install)').Trim()
+        if ([string]::IsNullOrWhiteSpace($location)) {
+            # Skipping keeps the choice of MDR type but writes nothing for it, and defers the keystore:
+            # a keystore stored with -t Oracle/Postgres next to a startUp.properties still pointing at
+            # Derby would be inconsistent. Show-NextSteps prints what to set by hand.
+            Write-Log -Level Warn -Message "Repository connection skipped. The install will leave startUp.properties on Derby and defer the keystore; the end of the run lists what to set."
+            return $null
+        }
+        if ($location -match $pattern) { break }
+        Write-Log -Level Warn -Message "That does not look like a $MdrType repository location - see the format above."
+    }
+    $dbName = ''
+    while ([string]::IsNullOrWhiteSpace($dbName)) { $dbName = (Read-PromptWithDefault -Prompt 'Repository database name' -Default 'striimrepo').Trim() }
+    $user = ''
+    while ([string]::IsNullOrWhiteSpace($user)) { $user = (Read-PromptWithDefault -Prompt 'Repository user' -Default $defUser).Trim() }
+    $endpoint = Get-MdrEndpoint -MdrType $MdrType -Location $location
+    if ($endpoint) {
+        if (Test-ClusterReachability -ServerAddress $endpoint.Hosts -Port $endpoint.Port) {
+            Write-Log -Level Success -Message "Repository port $($endpoint.Port) on $($endpoint.Hosts) is reachable."
+        } else {
+            Write-Log -Level Warn -Message "Cannot reach $($endpoint.Hosts) on port $($endpoint.Port) from this host right now. The Node will not start until it can - you can continue anyway."
+        }
+    }
+    Write-Log -Level Info -Message ("SSL to the repository is not configured by this wizard. If it needs SSL, set {0} in conf\startUp.properties after the install." -f $(if ($MdrType -eq 'Postgres') { 'PostgresMDRCertPath' } else { 'the SSL URL and OracleMDRTrustStore / OracleMDRTrustStoreType' }))
+    return [pscustomobject]@{ Location = $location; DbName = $dbName; User = $user }
+}
+
+function Test-ExternalMdr {
+    # True when the interview chose Oracle or PostgreSQL for the metadata repository (Node only).
+    param([Parameter(Mandatory)][object]$Interview)
+    return ($Interview.NodeType -eq 'N' -and $Interview.PSObject.Properties['MdrType'] -and
+            $Interview.MdrType -in @('Oracle', 'Postgres') -and
+            $Interview.PSObject.Properties['MdrLocation'] -and $Interview.MdrLocation)
+}
+
 function Read-NodeLicenseSettings {
     # Node profile only: startUp.properties required props the Agent flow never needs.
     # Optional -Defaults (from a prior config backup) prefill each prompt.
@@ -1509,10 +1744,16 @@ function Read-InstallInterview {
     # All user decisions, collected once, in spec 2.2 order. No admin required.
     param([string]$SuggestedPath, [string]$SuggestedVersion)
     Show-SystemSnapshot
-    $profile = Show-PickList -Title 'Install profile:' -Items @(
-        [pscustomobject]@{ NodeType = 'A'; Label = 'Striim Forwarding Agent (default)' },
-        [pscustomobject]@{ NodeType = 'N'; Label = 'Striim Node' }
-    ) -DisplayWith { param($i) $i.Label }
+    while ($true) {
+        $profile = Show-PickList -Title 'Install profile:' -Items @(
+            [pscustomobject]@{ NodeType = 'A'; Join = $false; Label = 'Forwarding Agent' },
+            [pscustomobject]@{ NodeType = 'N'; Join = $false; Label = 'Node - First server in cluster' },
+            [pscustomobject]@{ NodeType = 'N'; Join = $true;  Label = 'Node - Join an existing cluster' }
+        ) -DisplayWith { param($i) $i.Label }
+        if (-not $profile.Join) { break }
+        $joined = Read-JoinClusterInterview -SuggestedPath $SuggestedPath -SuggestedVersion $SuggestedVersion
+        if ($joined) { return $joined }   # $null = declined at the confirmation: pick again
+    }
     $nodeType = $profile.NodeType
     $targetVersion = Read-StriimVersion -NodeType $nodeType -SuggestedVersion $SuggestedVersion
     $installPath = Read-InstallPath -NodeType $nodeType -SuggestedPath $SuggestedPath
@@ -1548,31 +1789,50 @@ function Read-InstallInterview {
     $installService = Confirm-UserChoice -Prompt 'Register Striim as a Windows service?' -DefaultChoice 'y'
     $keystorePassword = $null; $sysPassword = $null; $adminPassword = $null
     $mdrType = $null; $mdrPassword = $null
+    $mdrLocation = $null; $mdrDbName = $null; $mdrUser = $null
     if ($restoreKeystore) {
         Write-Log -Level Info -Message 'Keystore will be restored from the backup - skipping the keystore password prompts.'
     } else {
-        Write-Host "`nKeystore setup (optional - skip either to do keystore config interactively at the end):" -ForegroundColor Cyan
-        $keystorePassword = Read-OptionalSecurePassword -Prompt "$(if ($nodeType -eq 'N') { 'Node' } else { 'Agent' }) keystore password"
-        $sysPassword = Read-OptionalSecurePassword -Prompt "Cluster 'sys' user password"
-        # sksConfig.bat (Node) also sets the 'admin' user's password; aksConfig.bat (Agent) has no such option.
         if ($nodeType -eq 'N') {
-            $adminPassword = Read-OptionalSecurePassword -Prompt "Cluster 'admin' user password"
             # sksConfig also stores the metadata repository (MDR) credentials, and aborts with
             # 'Unsupported MDR type: "' when it is given no type - after it has already written
             # sks.p12/sksKey.pwd, so the keystore looks present but is incomplete. Flags verified
             # in sksConfig.bat (5.4.4.0): -t MDR Type, -p MDR Password. Both are needed for the
-            # non-interactive run - see Test-KeystorePasswordsProvided.
+            # non-interactive run - see Get-KeystoreDeferralReason.
             $mdrType = Show-PickList -Title 'Metadata repository (MDR) type:' -Items @('Derby', 'Oracle', 'Postgres') -DisplayWith {
                 param($i) if ($i -eq 'Derby') { 'Derby (bundled with the Node - default)' } else { $i }
+            }
+            if ($mdrType -ne 'Derby') {
+                $ext = Read-ExternalMdrSettings -MdrType $mdrType
+                if ($ext) { $mdrLocation = $ext.Location; $mdrDbName = $ext.DbName; $mdrUser = $ext.User }
             }
             if ($mdrType -eq 'Oracle') {
                 Write-Log -Level Warn -Message 'Oracle MDR over SSL (sksConfig -l/-e/-r) is not handled by this wizard. If your Oracle MDR needs SSL, skip the MDR password below and run the keystore script yourself at the end.'
             }
-            $mdrPassword = Read-OptionalSecurePassword -Prompt "MDR ($mdrType) database password"
         }
-        foreach ($sec in @($keystorePassword, $sysPassword, $adminPassword, $mdrPassword)) {
-            if ($sec -and -not (Test-CmdSafeSecret -Secure $sec)) {
-                Write-Log -Level Warn -Message 'A keystore password contains characters that cannot be passed safely on the command line (allowed: letters, digits and @#$*_+-[]{}:./?~). Keystore generation will be deferred: run the keystore script yourself at the end.'
+        # Loop until the passwords are usable or the user chooses to defer. Previously a skipped or
+        # unusable password silently deferred keystore generation, and the summary could only say 'a
+        # password was skipped, or cannot be passed' - with no way to tell which, or to fix it.
+        while ($true) {
+            Write-Host "`nKeystore setup (skip any to run the keystore script yourself at the end):" -ForegroundColor Cyan
+            $keystorePassword = Read-OptionalSecurePassword -Prompt "$(if ($nodeType -eq 'N') { 'Node' } else { 'Agent' }) keystore password"
+            $sysPassword = Read-OptionalSecurePassword -Prompt "Cluster 'sys' user password"
+            if ($nodeType -eq 'N') {
+                # sksConfig.bat (Node) also sets the 'admin' user's password; aksConfig.bat (Agent) has no such option.
+                $adminPassword = Read-OptionalSecurePassword -Prompt "Cluster 'admin' user password"
+                $mdrPassword = Read-OptionalSecurePassword -Prompt "MDR ($mdrType) database password"
+            }
+            $reason = Get-KeystoreDeferralReason -Interview ([pscustomobject]@{
+                NodeType = $nodeType; KeystorePassword = $keystorePassword; SysPassword = $sysPassword
+                AdminPassword = $adminPassword; MdrType = $mdrType; MdrPassword = $mdrPassword
+            })
+            if ($null -eq $reason) {
+                Write-Log -Level Success -Message 'Keystore passwords accepted - the keystore will be generated automatically.'
+                break
+            }
+            Write-Log -Level Warn -Message "Keystore generation would be deferred - $reason."
+            if (-not (Confirm-UserChoice -Prompt 'Re-enter the keystore passwords now?' -DefaultChoice 'y')) {
+                Write-Log -Level Info -Message 'Keystore generation deferred: the command to run is printed at the end of the install.'
                 break
             }
         }
@@ -1606,6 +1866,9 @@ function Read-InstallInterview {
         AdminPassword      = $adminPassword
         MdrType            = $mdrType
         MdrPassword        = $mdrPassword
+        MdrLocation        = $mdrLocation
+        MdrDbName          = $mdrDbName
+        MdrUser            = $mdrUser
         RestoreFrom        = $(if ($restoreBackup) { $restoreBackup.Path } else { $null })
         RestoreKeystore    = $restoreKeystore
     }
@@ -1666,18 +1929,31 @@ function New-InstallPlan {
         if ($Interview.IntegratedSecurity) { & $add "Place sqljdbc_auth.dll into C:\Windows\System32" }
         & $add "Add $($Interview.InstallPath)\lib to the system PATH"
         $httpsLabel = if ($Interview.HttpsEnabled) { 'HTTPS' } else { 'HTTP' }
-        if ($Interview.NodeType -eq 'A') {
+        if (Test-JoinCluster -Interview $Interview) {
+            & $add "Copy the cluster's keystore + startUp.properties (cluster '$($Interview.ClusterName)', $($Interview.SourceMetadataDb) repository)"
+            $joinNote = @("this server = $($Interview.NodeAddress)")
+            if ($Interview.IsTcpIpCluster) { $joinNote += "ServerNodeAddress=$($Interview.ServerNodeAddress)" }
+            & $add "Set startUp.properties for this server ($($joinNote -join ', '))"
+            if ($Interview.InstallService) {
+                & $add "Register '$($artifacts.ServiceName)' Windows service WITHOUT Derby (setupWindowsService.ps1 -noderby)"
+                & $add 'Sync service wrapper.conf JVM args with conf settings'
+            }
+        } elseif ($Interview.NodeType -eq 'A') {
             & $add "Write $($artifacts.ConfigFile) (cluster=$($Interview.ClusterName), server=$($Interview.ServerAddress), $httpsLabel)"
         } else {
-            & $add "Write $($artifacts.ConfigFile) (cluster=$($Interview.ClusterName), licence details)"
+            $mdrNote = if (Test-ExternalMdr -Interview $Interview) { ", $($Interview.MdrType) repository $($Interview.MdrLocation) as $($Interview.MdrUser)" } else { '' }
+            & $add "Write $($artifacts.ConfigFile) (cluster=$($Interview.ClusterName), licence details$mdrNote)"
         }
+        if (Test-JoinCluster -Interview $Interview) {
+            # Joining: no keystore generation, drivers or Derby handling - listed above.
+        } else {
         if ($Interview.RestoreFrom) {
             $restoreWhat = if ($Interview.RestoreKeystore) { 'keystore, log4j config, and non-default jars' } else { 'log4j config and non-default jars' }
             & $add "Restore $restoreWhat from $($Interview.RestoreFrom)"
         }
         $pwNote = if ($Interview.RestoreKeystore) { 'restored from backup - generation will be skipped' }
                   elseif (Test-KeystorePasswordsProvided -Interview $Interview) { 'passwords provided' }
-                  else { 'DEFERRED - you will run this yourself after the install' }
+                  else { "DEFERRED - $(Get-KeystoreDeferralReason -Interview $Interview)" }
         & $add "Generate keystore via $(Split-Path $artifacts.KeystoreScript -Leaf)  ($pwNote)"
         if (@($Interview.Drivers).Count -gt 0) {
             & $add "Install JDBC drivers: $(@($Interview.Drivers | ForEach-Object { $_.Label }) -join ', ')"
@@ -1685,6 +1961,8 @@ function New-InstallPlan {
         if ($Interview.InstallService) {
             & $add "Register '$($artifacts.ServiceName)' Windows service"
             & $add 'Sync service wrapper.conf JVM args with conf settings'
+            if (Test-ExternalMdr -Interview $Interview) { & $add 'Disable the bundled Derby service (repository is external)' }
+        }
         }
     } elseif ($Mode -eq 'Drivers') {
         & $add "Install JDBC drivers: $(@($Interview.Drivers | ForEach-Object { $_.Label }) -join ', ')"
@@ -1733,6 +2011,10 @@ function Show-PlanReview {
     Write-Host ''
     Write-Host ('+' + ('-' * 72)) -ForegroundColor Cyan
     Write-Host ("| {0} PLAN - Striim {1} {2} -> {3}" -f $Plan.Mode.ToUpper(), $artifacts.ProfileName, $Plan.Interview.Version, $Plan.Interview.InstallPath) -ForegroundColor White
+    if (Test-JoinCluster -Interview $Plan.Interview) {
+        Write-Host ("| NEW SERVER: installs a new Node on THIS machine and joins existing cluster '{0}'." -f $Plan.Interview.ClusterName) -ForegroundColor Yellow
+        Write-Host '|             Nothing is installed on or changed on the existing servers.' -ForegroundColor Yellow
+    }
     foreach ($action in $Plan.Actions) {
         Write-Host ('| {0,2}. {1}' -f $action.Order, $action.Description)
     }
@@ -1762,7 +2044,14 @@ function ConvertTo-PlanDocument {
         Drivers = @($iv.Drivers); InstallService = $iv.InstallService
         KeystorePasswordEnc = $ksEnc; SysPasswordEnc = $sysEnc; AdminPasswordEnc = $adminEnc
         MdrType = $mdrTypeDoc; MdrPasswordEnc = $mdrEnc
+        MdrLocation = $(if ($iv.PSObject.Properties['MdrLocation']) { $iv.MdrLocation } else { $null })
+        MdrDbName   = $(if ($iv.PSObject.Properties['MdrDbName']) { $iv.MdrDbName } else { $null })
+        MdrUser     = $(if ($iv.PSObject.Properties['MdrUser']) { $iv.MdrUser } else { $null })
         RestoreFrom = $iv.RestoreFrom; RestoreKeystore = [bool]$iv.RestoreKeystore
+        JoinCluster = [bool](Get-OptionalProperty $iv 'JoinCluster'); NoDerby = [bool](Get-OptionalProperty $iv 'NoDerby')
+        JoinStagingDir = (Get-OptionalProperty $iv 'JoinStagingDir'); NodeAddress = (Get-OptionalProperty $iv 'NodeAddress')
+        SetInterfaces = [bool](Get-OptionalProperty $iv 'SetInterfaces'); IsTcpIpCluster = [bool](Get-OptionalProperty $iv 'IsTcpIpCluster')
+        ServerNodeAddress = (Get-OptionalProperty $iv 'ServerNodeAddress'); SourceMetadataDb = (Get-OptionalProperty $iv 'SourceMetadataDb')
     }
     $uninstallDoc = if ($Plan.PSObject.Properties['Uninstall']) { $Plan.Uninstall } else { $null }
     $backupDoc = if ($Plan.PSObject.Properties['Backup']) { $Plan.Backup } else { $null }
@@ -1792,7 +2081,14 @@ function ConvertFrom-PlanDocument {
         Drivers = @($iv.Drivers); InstallService = [bool]$iv.InstallService
         KeystorePassword = $ks; SysPassword = $sys; AdminPassword = $admin
         MdrType = $mdrTypeValue; MdrPassword = $mdr
+        MdrLocation = $(if ($iv.PSObject.Properties['MdrLocation']) { $iv.MdrLocation } else { $null })
+        MdrDbName   = $(if ($iv.PSObject.Properties['MdrDbName']) { $iv.MdrDbName } else { $null })
+        MdrUser     = $(if ($iv.PSObject.Properties['MdrUser']) { $iv.MdrUser } else { $null })
         RestoreFrom = $iv.RestoreFrom; RestoreKeystore = [bool]$iv.RestoreKeystore
+        JoinCluster = [bool](Get-OptionalProperty $iv 'JoinCluster'); NoDerby = [bool](Get-OptionalProperty $iv 'NoDerby')
+        JoinStagingDir = (Get-OptionalProperty $iv 'JoinStagingDir'); NodeAddress = (Get-OptionalProperty $iv 'NodeAddress')
+        SetInterfaces = [bool](Get-OptionalProperty $iv 'SetInterfaces'); IsTcpIpCluster = [bool](Get-OptionalProperty $iv 'IsTcpIpCluster')
+        ServerNodeAddress = (Get-OptionalProperty $iv 'ServerNodeAddress'); SourceMetadataDb = (Get-OptionalProperty $iv 'SourceMetadataDb')
     }
     $uninstall = if ($Document.PSObject.Properties['Uninstall']) { $Document.Uninstall } else { $null }
     $backup = if ($Document.PSObject.Properties['Backup']) { $Document.Backup } else { $null }
@@ -1879,7 +2175,8 @@ function New-DownloadBatchStep {
         foreach ($f in $files) {
             $target = Join-Path $downloadDir $f.Name
             if (-not (Get-RemoteFile -Uri $f.Url -OutFile $target -Sha256 $f.Sha256)) {
-                throw "Failed to download $($f.Name) from $($f.Url)"
+                throw ("Failed to download $($f.Name) from $($f.Url). For an offline install it must already be at " +
+                       "$target - check that the bundle's downloads\ folder sits beside Install-Striim.ps1.")
             }
         }
     }.GetNewClosure()
@@ -2452,6 +2749,14 @@ function Write-AgentConfig {
         $props['LicenceKey']  = $iv.NodeLicense.LicenceKey
         $props['ProductKey']  = $iv.NodeLicense.ProductKey
         $props['WAClusterName'] = $iv.ClusterName
+        if (Test-ExternalMdr -Interview $iv) {
+            # Striim docs: MetadataDb=postgres|oracle plus location, database name and user. The
+            # password lives in the keystore (sksConfig -p), never in this file.
+            $props['MetadataDb'] = ([string]$iv.MdrType).ToLower()
+            $props['MetaDataRepositoryLocation'] = $iv.MdrLocation
+            $props['MetaDataRepositoryDBname'] = $iv.MdrDbName
+            $props['MetaDataRepositoryUname'] = $iv.MdrUser
+        }
     }
     if (-not [string]::IsNullOrWhiteSpace($iv.MemMax)) { $props['MEM_MAX'] = $iv.MemMax }
     if (-not [string]::IsNullOrWhiteSpace($iv.MemMin)) { $props['MEM_MIN'] = $iv.MemMin }
@@ -2554,6 +2859,12 @@ function Test-AgentConfigWritten {
     } else {
         foreach ($p in @('CompanyName', 'LicenceKey', 'ProductKey')) { $expected[$p] = $null }
         $expected['WAClusterName'] = [string]$iv.ClusterName
+        if (Test-ExternalMdr -Interview $iv) {
+            $expected['MetadataDb'] = ([string]$iv.MdrType).ToLower()
+            $expected['MetaDataRepositoryLocation'] = [string]$iv.MdrLocation
+            $expected['MetaDataRepositoryDBname'] = [string]$iv.MdrDbName
+            $expected['MetaDataRepositoryUname'] = [string]$iv.MdrUser
+        }
     }
     if (-not [string]::IsNullOrWhiteSpace($iv.MemMax)) { $expected['MEM_MAX'] = [string]$iv.MemMax }
     if (-not [string]::IsNullOrWhiteSpace($iv.MemMin)) { $expected['MEM_MIN'] = [string]$iv.MemMin }
@@ -2636,13 +2947,13 @@ function Split-ServiceCommandLine {
 function Get-ExpectedYajswServiceNames {
     # The SCM names this profile's setup script registers: wrapper.ntservice.name from each yajsw
     # template beside it (Agent: wrapper.conf.agent; Node: wrapper.conf.server + wrapper.conf.derby).
-    param([Parameter(Mandatory)][string]$ServiceConfigDir)
+    param([Parameter(Mandatory)][string]$ServiceConfigDir, [string[]]$Exclude = @())
     $names = foreach ($t in @(Get-ChildItem -LiteralPath $ServiceConfigDir -File -Filter 'wrapper.conf.*' -ErrorAction SilentlyContinue)) {
         foreach ($l in @(Get-Content -LiteralPath $t.FullName)) {
             if ($l -match '^\s*wrapper\.ntservice\.name\s*=\s*(\S.*?)\s*$') { $Matches[1]; break }
         }
     }
-    return @($names | Where-Object { $_ } | Select-Object -Unique)
+    return @($names | Where-Object { $_ -and $Exclude -notcontains $_ } | Select-Object -Unique)
 }
 
 function Test-ServiceOwnedBy {
@@ -2657,8 +2968,9 @@ function Test-YajswServiceSet {
     # Read-only. Every service the profile registers (Get-ExpectedYajswServiceNames) exists, belongs
     # to this installation, and starts an existing, rooted, safely quoted executable. Used after
     # setup and as the service step's idempotence check, so a missing or bare Derby fails both.
-    param([Parameter(Mandatory)][string]$ServiceConfigDir)
-    $names = @(Get-ExpectedYajswServiceNames -ServiceConfigDir $ServiceConfigDir)
+    # -Exclude: names deliberately not registered (a -noderby server: 'Derby').
+    param([Parameter(Mandatory)][string]$ServiceConfigDir, [string[]]$Exclude = @())
+    $names = @(Get-ExpectedYajswServiceNames -ServiceConfigDir $ServiceConfigDir -Exclude $Exclude)
     if ($names.Count -eq 0) { return $false }
     foreach ($n in $names) {
         $svc = Get-CimInstance Win32_Service -Filter "Name='$n'" -ErrorAction SilentlyContinue
@@ -2680,8 +2992,8 @@ function Repair-ServiceJavaPath {
     #   unquoted rooted path with spaces  -> the same path, quoted
     # Everything else is left alone: absent services, other installations' services, non-Java bare
     # executables. Test-YajswServiceSet then decides whether the registration is good.
-    param([Parameter(Mandatory)][string]$ServiceConfigDir, [Parameter(Mandatory)][string]$JavaExe)
-    foreach ($n in @(Get-ExpectedYajswServiceNames -ServiceConfigDir $ServiceConfigDir)) {
+    param([Parameter(Mandatory)][string]$ServiceConfigDir, [Parameter(Mandatory)][string]$JavaExe, [string[]]$Exclude = @())
+    foreach ($n in @(Get-ExpectedYajswServiceNames -ServiceConfigDir $ServiceConfigDir -Exclude $Exclude)) {
         $svc = Get-CimInstance Win32_Service -Filter "Name='$n'" -ErrorAction SilentlyContinue
         if ($null -eq $svc -or -not $svc.PathName) { continue }
         if (-not (Test-ServiceOwnedBy -PathName $svc.PathName -ServiceConfigDir $ServiceConfigDir)) { continue }
@@ -2731,16 +3043,23 @@ function Install-StriimService {
     $env:JAVA_HOME = if (Test-Path -LiteralPath (Join-Path $candidateHome 'bin\java.exe')) { $candidateHome } else { $null }
     Push-Location $serviceConfigDir
     try {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setupScript
+        if (Test-NoDerby -Interview $iv) {
+            # Striim's 'Adding a server to a cluster': setupWindowsService.ps1 -noderby - the cluster's
+            # repository lives elsewhere, so this server registers only the Striim service.
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setupScript -noderby
+        } else {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setupScript
+        }
         if ($LASTEXITCODE -ne 0) { throw "Service setup script exited with code $LASTEXITCODE." }
     } finally {
         Pop-Location
         $env:JAVA_HOME = $oldJavaHome
     }
     # setupWindows*.ps1 does not pass installService.bat's exit code on, so check the result itself.
-    Repair-ServiceJavaPath -ServiceConfigDir $serviceConfigDir -JavaExe $javaExe
-    if (-not (Test-YajswServiceSet -ServiceConfigDir $serviceConfigDir)) {
-        $expected = (Get-ExpectedYajswServiceNames -ServiceConfigDir $serviceConfigDir) -join ', '
+    $exclude = if (Test-NoDerby -Interview $iv) { @($artifacts.CompanionServiceNames) } else { @() }
+    Repair-ServiceJavaPath -ServiceConfigDir $serviceConfigDir -JavaExe $javaExe -Exclude $exclude
+    if (-not (Test-YajswServiceSet -ServiceConfigDir $serviceConfigDir -Exclude $exclude)) {
+        $expected = (Get-ExpectedYajswServiceNames -ServiceConfigDir $serviceConfigDir -Exclude $exclude) -join ', '
         throw "After $($artifacts.ServiceSetupScript), not every expected service ($expected) is registered for $serviceConfigDir with a full java.exe path."
     }
 }
@@ -2769,7 +3088,8 @@ function New-ServiceStep {
         # installation and start a rooted java.exe. A bare 'java.exe' can resolve via PATH here yet
         # not for the SCM at start time (it uses the PATH services.exe had at boot): treat as broken
         # so a reinstall/upgrade re-registers it.
-        if (-not (Test-YajswServiceSet -ServiceConfigDir (Join-Path $iv.InstallPath $artifacts.ServiceConfigDir))) { return $false }
+        $exclude = if (Test-NoDerby -Interview $iv) { @($artifacts.CompanionServiceNames) } else { @() }
+        if (-not (Test-YajswServiceSet -ServiceConfigDir (Join-Path $iv.InstallPath $artifacts.ServiceConfigDir) -Exclude $exclude)) { return $false }
         $null -ne (Resolve-WrapperConfPath -InstallPath $iv.InstallPath -NodeType $iv.NodeType)
     }.GetNewClosure() -Action {
         Install-StriimService -Plan $Plan
@@ -2800,27 +3120,49 @@ function Test-CmdSafeSecret {
     try { return [bool]($plain -cmatch '^[A-Za-z0-9@#$*_+\-\[\]{}:./?~]+$') } finally { $plain = $null }
 }
 
+function Get-KeystoreDeferralReason {
+    # $null when the keystore can be generated unattended; otherwise one line naming which password
+    # was skipped or is unusable. Never includes a password or any character from one.
+    param([Parameter(Mandatory)][object]$Interview)
+    if ($Interview.NodeType -eq 'N' -and -not ($Interview.PSObject.Properties['MdrType'] -and $Interview.MdrType)) {
+        return 'no MDR type was chosen'
+    }
+    if ($Interview.NodeType -eq 'N' -and $Interview.MdrType -in @('Oracle', 'Postgres') -and
+        -not ($Interview.PSObject.Properties['MdrLocation'] -and $Interview.MdrLocation)) {
+        return "the $($Interview.MdrType) repository connection details were skipped"
+    }
+    $labels = [ordered]@{ KeystorePassword = 'keystore password'; SysPassword = "'sys' password" }
+    if ($Interview.NodeType -eq 'N') {
+        # Required, not optional: sksConfig.bat initialises every option as SET X="" and forwards it
+        # as -D...="%X%", so an omitted flag reaches Java as a literal '"' rather than as 'unset'.
+        # That is exactly the 'Unsupported MDR type: "' abort - and an omitted -p would store '"' as
+        # the MDR password.
+        $labels['AdminPassword'] = "'admin' password"
+        $labels['MdrPassword'] = 'MDR password'
+    }
+    $skipped = @(); $unsafe = @()
+    foreach ($k in $labels.Keys) {
+        $v = if ($Interview.PSObject.Properties[$k]) { $Interview.$k } else { $null }
+        if (-not $v) { $skipped += $labels[$k]; continue }
+        if (-not (Test-CmdSafeSecret -Secure $v)) { $unsafe += $labels[$k] }
+    }
+    $parts = @()
+    if ($skipped.Count -gt 0) { $parts += "skipped: $($skipped -join ', ')" }
+    if ($unsafe.Count -gt 0) {
+        $parts += ("cannot be passed on the command line: $($unsafe -join ', ') (allowed characters: " +
+                   'letters, digits and @#$*_+-[]{}:./?~ - not ! % & ^ = , ; ( ) quotes or spaces)')
+    }
+    if ($parts.Count -eq 0) { return $null }
+    return ($parts -join '; ')
+}
+
 function Test-KeystorePasswordsProvided {
     # Non-interactive keystore generation needs every password the profile's script takes, each
     # cmd-safe (Test-CmdSafeSecret): Agent aksConfig.bat: keystore + sys. Node sksConfig.bat:
     # keystore + sys + admin + MDR type + MDR password. False means the keystore step is deferred to the interactive script -
     # the plan card, the step and Invoke-KeystoreConfig all decide with this one function.
     param([Parameter(Mandatory)][object]$Interview)
-    if (-not ($Interview.KeystorePassword -and $Interview.SysPassword)) { return $false }
-    $secrets = @($Interview.KeystorePassword, $Interview.SysPassword)
-    if ($Interview.NodeType -eq 'N') {
-        if (-not ($Interview.PSObject.Properties['AdminPassword'] -and $Interview.AdminPassword)) { return $false }
-        $secrets += $Interview.AdminPassword
-        if (-not ($Interview.PSObject.Properties['MdrType'] -and $Interview.MdrType)) { return $false }
-        # Required, not optional: sksConfig.bat initialises every option as SET X="" and forwards it
-        # as -D...="%X%", so an omitted flag reaches Java as a literal '"' rather than as 'unset'.
-        # That is exactly the 'Unsupported MDR type: "' abort - and an omitted -p would store '"' as
-        # the MDR password. Without one, defer to the interactive script instead of guessing.
-        if (-not ($Interview.PSObject.Properties['MdrPassword'] -and $Interview.MdrPassword)) { return $false }
-        $secrets += $Interview.MdrPassword
-    }
-    foreach ($sec in $secrets) { if (-not (Test-CmdSafeSecret -Secure $sec)) { return $false } }
-    return $true
+    return ($null -eq (Get-KeystoreDeferralReason -Interview $Interview))
 }
 
 function Invoke-CmdCapture {
@@ -2905,6 +3247,10 @@ function Invoke-KeystoreConfig {
                 if ($iv.NodeType -eq 'N') {
                     $cmdLine = "`"$batPath`" -k `"$ksPlain`" -s `"$sysPlain`" -a `"$adminPlain`" -t `"$($iv.MdrType)`""
                     $cmdLine += " -p `"$mdrPlain`""   # always present: Test-KeystorePasswordsProvided requires it
+                    # External MDR: the metering tables (DefineMeteringRepos*.sql) are created by the same
+                    # database user as the metadata tables, so the metering password is the MDR password.
+                    # Omitting -m would store a literal '"' (see Get-KeystoreDeferralReason).
+                    if (Test-ExternalMdr -Interview $iv) { $cmdLine += " -m `"$mdrPlain`"" }
                 } else {
                     $cmdLine = "`"$batPath`" -k `"$ksPlain`" -p `"$sysPlain`""
                 }
@@ -3169,6 +3515,18 @@ function Get-InstallSteps {
     [void]$steps.Add((New-ScriptCopyStep -Plan $Plan))
     if ($iv.IntegratedSecurity) { [void]$steps.Add((New-AuthDllStep -Plan $Plan)) }
     [void]$steps.Add((New-PathStep -Plan $Plan))
+    if (Test-JoinCluster -Interview $iv) {
+        # Joining an existing cluster: the cluster's own keystore and startUp.properties replace the
+        # config + keystore generation of a first server. No sksConfig, no repository setup.
+        [void]$steps.Add((New-JoinCopyStep -Plan $Plan))
+        [void]$steps.Add((New-JoinConfigStep -Plan $Plan))
+        foreach ($s in (Get-PatchSteps -TargetVersion $iv.Version -NodeType $iv.NodeType -LibPath (Join-Path $iv.InstallPath 'lib'))) { [void]$steps.Add($s) }
+        if ($iv.InstallService) {
+            [void]$steps.Add((New-ServiceStep -Plan $Plan))
+            [void]$steps.Add((New-WrapperSyncStep -Plan $Plan))
+        }
+        return @($steps)
+    }
     [void]$steps.Add((New-ConfigStep -Plan $Plan))
     # Restore before the keystore step: it brings back the keystore pair (but not agent.conf), which
     # makes that step's Test pass so generation is correctly skipped for a restored agent.
@@ -3187,8 +3545,83 @@ function Get-InstallSteps {
         # Must follow registration: the service step is what creates wrapper.conf, so this is the
         # first point at which the JVM args can be synced with agent.conf.
         [void]$steps.Add((New-WrapperSyncStep -Plan $Plan))
+        if (Test-ExternalMdr -Interview $iv) { [void]$steps.Add((New-DisableDerbyStep -Plan $Plan)) }
     }
     return @($steps)
+}
+
+function New-JoinCopyStep {
+    # Copy the cluster's keystore pair and startUp.properties (staged at interview time) into conf\,
+    # then delete the staged copies - sksKey.pwd unlocks the cluster keystore and should not linger.
+    param([Parameter(Mandatory)][object]$Plan)
+    $iv = $Plan.Interview
+    $artifacts = Get-ProfileArtifacts -NodeType 'N'
+    $staging = [string]$iv.JoinStagingDir
+    $confDir = Join-Path $iv.InstallPath 'conf'
+    return New-InstallStep -Name "Copy the cluster's keystore and startUp.properties into conf\" -Critical -Test {
+        $configPath = Join-Path $iv.InstallPath $artifacts.ConfigFile
+        ($null -ne (Get-ExistingKeystorePath -InstallPath $iv.InstallPath -NodeType 'N')) -and
+            (Test-Path (Join-Path $iv.InstallPath $artifacts.PwdFile)) -and
+            ([string](Get-ConfigProperty -ConfigPath $configPath -PropertyName 'WAClusterName') -eq [string]$iv.ClusterName)
+    }.GetNewClosure() -Action {
+        if (-not (Test-Path -LiteralPath $staging)) {
+            throw "The copied cluster files are no longer at $staging. Re-run the installer and point it at the first server's conf folder again."
+        }
+        foreach ($f in @(Get-ChildItem -LiteralPath $staging -File)) {
+            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $confDir $f.Name) -Force
+        }
+        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+    }.GetNewClosure()
+}
+
+function Get-JoinConfigProperties {
+    # startUp.properties values that differ on this server from the copied file.
+    param([Parameter(Mandatory)][object]$Interview)
+    $props = [ordered]@{}
+    if ((Get-OptionalProperty $Interview 'SetInterfaces') -and $Interview.NodeAddress) { $props['Interfaces'] = [string]$Interview.NodeAddress }
+    if ((Get-OptionalProperty $Interview 'IsTcpIpCluster') -and $Interview.ServerNodeAddress) { $props['ServerNodeAddress'] = [string]$Interview.ServerNodeAddress }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Interview.MemMax)) { $props['MEM_MAX'] = [string]$Interview.MemMax }
+    return $props
+}
+
+function New-JoinConfigStep {
+    param([Parameter(Mandatory)][object]$Plan)
+    $iv = $Plan.Interview
+    $configPath = Join-Path $iv.InstallPath (Get-ProfileArtifacts -NodeType 'N').ConfigFile
+    return New-InstallStep -Name 'Set this server''s address and memory in startUp.properties' -Test {
+        $props = Get-JoinConfigProperties -Interview $iv
+        @($props.Keys | Where-Object { [string](Get-ConfigProperty -ConfigPath $configPath -PropertyName $_) -ne [string]$props[$_] }).Count -eq 0
+    }.GetNewClosure() -Action {
+        $props = Get-JoinConfigProperties -Interview $iv
+        if ($props.Count -gt 0) { Set-ConfigFileProperties -ConfigPath $configPath -Properties $props }
+    }.GetNewClosure()
+}
+
+function New-DisableDerbyStep {
+    # With the repository on Oracle/PostgreSQL the bundled Derby is unused. setupWindowsService.ps1
+    # still registers it and makes 'Striim' depend on it, so it would start with every Striim start.
+    # Striim's docs say to disable it; here: drop the dependency, stop it, set it to Disabled. The
+    # registration is kept (uninstall removes it), so switching back to Derby is a re-enable.
+    param([Parameter(Mandatory)][object]$Plan)
+    $iv = $Plan.Interview
+    $artifacts = Get-ProfileArtifacts -NodeType $iv.NodeType
+    return New-InstallStep -Name 'Disable the bundled Derby service (repository is external)' -Test {
+        $derby = @(Get-OwnedCompanionServices -InstallPath $iv.InstallPath -NodeType $iv.NodeType)
+        if ($derby.Count -eq 0) { return $true }
+        $main = Get-Service -Name $artifacts.ServiceName -ErrorAction SilentlyContinue
+        $deps = if ($main) { @($main.ServicesDependedOn | ForEach-Object { $_.Name }) } else { @() }
+        @($derby | Where-Object { $_.StartMode -ne 'Disabled' -or $deps -contains $_.Name }).Count -eq 0
+    }.GetNewClosure() -Action {
+        $main = Get-StriimServiceCim -ServiceName $artifacts.ServiceName
+        if ($main) {
+            & sc.exe config "$($main.Name)" depend= / | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc.exe could not remove the Derby dependency from '$($main.Name)' (exit $LASTEXITCODE)." }
+        }
+        foreach ($d in @(Get-OwnedCompanionServices -InstallPath $iv.InstallPath -NodeType $iv.NodeType)) {
+            if ($d.State -ne 'Stopped') { Stop-Service -Name $d.Name -Force -ErrorAction SilentlyContinue }
+            Set-Service -Name $d.Name -StartupType Disabled
+        }
+    }.GetNewClosure()
 }
 #endregion ExecuteSteps
 
@@ -3239,6 +3672,14 @@ function Get-VerifySteps {
         [void]$steps.Add((New-InstallStep -Name "Cluster auth port $($iv.AuthPort) reachable" -Test {
             Test-ClusterReachability -ServerAddress $iv.ServerAddress -Port $iv.AuthPort
         }.GetNewClosure()))
+    }
+    if (Test-ExternalMdr -Interview $iv) {
+        $mdrEndpoint = Get-MdrEndpoint -MdrType $iv.MdrType -Location $iv.MdrLocation
+        if ($mdrEndpoint) {
+            [void]$steps.Add((New-InstallStep -Name "Metadata repository port $($mdrEndpoint.Port) on $($mdrEndpoint.Hosts) reachable" -Test {
+                Test-ClusterReachability -ServerAddress $mdrEndpoint.Hosts -Port $mdrEndpoint.Port
+            }.GetNewClosure()))
+        }
     }
     [void]$steps.Add((New-InstallStep -Name 'Install drive has >= 10% free disk' -Test {
         $letter = $iv.InstallPath.Substring(0, 1).ToUpper()
@@ -3308,7 +3749,7 @@ function Show-NextSteps {
         Write-Host ''
         Write-Host '  ACTION REQUIRED - the keystore has not been generated yet.' -ForegroundColor Yellow
         if ($script:KeystoreDeferred) {
-            Write-Host '  A keystore password was skipped, or cannot be passed on the command line, so this step needs a terminal.'
+            Write-Host ("  Reason: {0}." -f (Get-KeystoreDeferralReason -Interview $Plan.Interview))
         } else {
             Write-Host '  The keystore step did not complete.'
         }
@@ -3340,9 +3781,59 @@ function Show-NextSteps {
     } else {
         Write-Host ("  Start the service:   Start-Service '{0}'" -f $artifacts.ServiceName)
     }
+    $ivp = $Plan.Interview
+    if (Test-JoinCluster -Interview $ivp) {
+        Write-Host ''
+        Write-Host ("  JOINING CLUSTER '{0}' - finish on the EXISTING servers:" -f $ivp.ClusterName) -ForegroundColor Yellow
+        $stepNo = 1
+        if ($ivp.IsTcpIpCluster) {
+            Write-Host ("  {0}. On EVERY existing server, set this line in striim\conf\startUp.properties and restart Striim" -f $stepNo); $stepNo++
+            Write-Host '     (it must be identical on all servers):'
+            Write-Host ("       ServerNodeAddress={0}" -f $ivp.ServerNodeAddress)
+        }
+        Write-Host ("  {0}. Open TCP 5701 between this server and every existing server, in both directions." -f $stepNo); $stepNo++
+        Write-Host ("  {0}. Check this server's clock is in sync with the existing servers." -f $stepNo); $stepNo++
+        Write-Host ("  {0}. If Striim issued a new LicenceKey for the extra server, update it on every server." -f $stepNo); $stepNo++
+        Write-Host ("  {0}. Start this server (below), then confirm it appears on the Monitor page of the cluster's web console." -f $stepNo)
+        Write-Host ''
+    }
+    if ($ivp.NodeType -eq 'N' -and $ivp.PSObject.Properties['MdrType'] -and $ivp.MdrType -in @('Oracle', 'Postgres') -and
+        -not (Test-ExternalMdr -Interview $ivp)) {
+        $t = $ivp.MdrType
+        Write-Host ''
+        Write-Host ("  ACTION REQUIRED - {0} repository details were skipped; the Node is still set up for Derby." -f $t) -ForegroundColor Yellow
+        Write-Host ("  1. Run DefineMetadataRepos{0}.sql and DefineMeteringRepos{0}.sql from {1}\conf on the database." -f $t, $ivp.InstallPath)
+        Write-Host ("  2. In {0}\conf\startUp.properties set:" -f $ivp.InstallPath)
+        Write-Host ("       MetadataDb={0}" -f $t.ToLower())
+        Write-Host ("       MetaDataRepositoryLocation={0}" -f $(if ($t -eq 'Postgres') { '<host>:<port>/striimrepo' } else { 'jdbc:oracle:thin:@<host>:<port>/<service name>' }))
+        Write-Host '       MetaDataRepositoryDBname=striimrepo'
+        Write-Host ("       MetaDataRepositoryUname={0}" -f $(if ($t -eq 'Postgres') { 'striim' } else { 'striimrepo' }))
+        Write-Host ("  3. Run sksConfig.bat (above) with MDR type {0} and the repository password." -f $t)
+        # Disabling Derby alone would stop Striim starting: setupWindowsService.ps1 makes Striim depend
+        # on it. Name the SCM service so the sc.exe line can be pasted as-is.
+        $mainSvc = Get-StriimServiceCim -ServiceName $artifacts.ServiceName
+        $mainName = if ($mainSvc) { $mainSvc.Name } else { '<Striim service name>' }
+        Write-Host "  4. Optional - the bundled Derby is then unused. Remove Striim's dependency on it first, then disable it:"
+        Write-Host ("       sc.exe config `"{0}`" depend= /" -f $mainName)
+        Write-Host "       Set-Service Derby -StartupType Disabled"
+        Write-Host ''
+    }
+    if (Test-ExternalMdr -Interview $Plan.Interview) {
+        $t = $Plan.Interview.MdrType
+        Write-Host ''
+        Write-Host ("  BEFORE FIRST START - the {0} repository tables must exist." -f $t) -ForegroundColor Yellow
+        Write-Host ("  If not done yet, run {0}\conf\DefineMetadataRepos{1}.sql and DefineMeteringRepos{1}.sql" -f $Plan.Interview.InstallPath, $t)
+        Write-Host ("  on {0} as user '{1}'. The Node cannot start without them." -f $Plan.Interview.MdrLocation, $Plan.Interview.MdrUser)
+        Write-Host ''
+    }
     Write-Host ("  Stop the service:    Stop-Service '{0}'" -f $artifacts.ServiceName)
-    Write-Host ("  Agent logs:          {0}\logs\" -f $Plan.Interview.InstallPath)
-    Write-Host ("  In the Striim console: once started, the agent appears under Monitor > Agents for cluster '{0}'." -f $Plan.Interview.ClusterName)
+    if ($Plan.Interview.NodeType -eq 'N') {
+        Write-Host ("  Server logs:         {0}\logs\" -f $Plan.Interview.InstallPath)
+        Write-Host '  Web console:         http://localhost:9080 (https://localhost:9081 with HTTPS) - log in as admin.'
+    } else {
+        Write-Host ("  Agent logs:          {0}\logs\" -f $Plan.Interview.InstallPath)
+        Write-Host ("  In the Striim console: once started, the agent appears under Monitor > Agents for cluster '{0}'." -f $Plan.Interview.ClusterName)
+    }
     if ($script:TranscriptPath) { Write-Host ("  Install transcript:  {0}" -f $script:TranscriptPath) }
 }
 #endregion Verify
@@ -3749,8 +4240,16 @@ function ConvertTo-InterviewFromInstall {
         AdminPassword = $null
         MdrType = $null
         MdrPassword = $null
+        MdrLocation = $null
+        MdrDbName = $null
+        MdrUser = $null
         RestoreFrom = $null
         RestoreKeystore = $false
+        JoinCluster = $false
+        # A Node whose Striim service is registered but has no Derby of its own was added to a cluster
+        # with -noderby: keep it that way on reinstall/upgrade.
+        NoDerby = ($Install.Type -eq 'N' -and $Install.ServiceState -ne 'not registered' -and
+                   @(Get-OwnedCompanionServices -InstallPath $Install.Path -NodeType 'N').Count -eq 0)
     }
 }
 
@@ -4726,7 +5225,7 @@ function Invoke-Main {
         # dir the (possibly non-admin) parent chose - otherwise, when this process re-probes and finds
         # its own dir writable, downloads would scatter into e.g. C:\Windows\System32\downloads.
         $script:WorkingDir  = Split-Path -Parent $PlanFile
-        $script:DownloadDir = Join-Path $script:WorkingDir 'downloads'
+        $script:DownloadDir = Resolve-DownloadDir -WorkingDir $script:WorkingDir
         $plan = Read-PlanFile -Path $PlanFile
         try {
             Invoke-PlanExecution -Plan $plan
