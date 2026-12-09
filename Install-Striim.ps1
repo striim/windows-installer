@@ -81,7 +81,7 @@ $script:WarningsCollected = New-Object System.Collections.ArrayList
 # Version of THIS installer script. Bump on every change that ships. Shown in the header and the
 # transcript together with a hash of the file actually running, so a stale copy (raw.githubusercontent
 # caches for a few minutes) or a locally edited one is obvious from a screenshot or a log.
-$script:InstallerVersion = '2026.12.08.10'
+$script:InstallerVersion = '2026.12.09.1'
 
 $script:DefaultStriimVersion   = '5.4.0.6'
 $script:MinSupportedVersion    = [version]'5.0'
@@ -1907,7 +1907,7 @@ function New-InstallPlan {
 
     if ($Mode -in @('Install', 'Reinstall', 'Upgrade')) {
         if ($Backup -and $Backup.DoBackup) {
-            & $add "Back up config, keystore, log4j, and non-default jars -> $($Backup.BackupDir)"
+            & $add "Back up config, keystore, log4j, service wrapper.conf, and non-default jars -> $($Backup.BackupDir)"
         }
         if ($Mode -eq 'Upgrade') {
             & $add "Stop + deregister '$($artifacts.ServiceName)' service (the wrapper is version-specific)"
@@ -1961,6 +1961,7 @@ function New-InstallPlan {
         if ($Interview.InstallService) {
             & $add "Register '$($artifacts.ServiceName)' Windows service"
             & $add 'Sync service wrapper.conf JVM args with conf settings'
+            if ($Backup -and $Backup.DoBackup) { & $add 'Copy custom JVM options from the previous wrapper.conf into the new one' }
             if (Test-ExternalMdr -Interview $Interview) { & $add 'Disable the bundled Derby service (repository is external)' }
         }
         }
@@ -3545,9 +3546,136 @@ function Get-InstallSteps {
         # Must follow registration: the service step is what creates wrapper.conf, so this is the
         # first point at which the JVM args can be synced with agent.conf.
         [void]$steps.Add((New-WrapperSyncStep -Plan $Plan))
+        # Upgrade / clean reinstall: the old wrapper.conf was backed up before the clean.
+        if ($Plan.PSObject.Properties['Backup'] -and $Plan.Backup -and $Plan.Backup.DoBackup) {
+            [void]$steps.Add((New-WrapperCarryForwardStep -Plan $Plan))
+        }
         if (Test-ExternalMdr -Interview $iv) { [void]$steps.Add((New-DisableDerbyStep -Plan $Plan)) }
     }
     return @($steps)
+}
+
+function Get-WrapperAdditionalArgs {
+    # Live 'wrapper.java.additional.<N> = <arg>' lines of a yajsw wrapper.conf, in file order.
+    # '.N.stripquotes'-style sub-keys and commented lines are not JVM options and are skipped.
+    param([Parameter(Mandatory)][string]$Path)
+    $out = New-Object System.Collections.ArrayList
+    foreach ($line in @(Get-Content -LiteralPath $Path)) {
+        if ($line.TrimStart().StartsWith('#')) { continue }
+        if ($line -match '^\s*wrapper\.java\.additional\.(?<n>\d+)\s*=\s*(?<arg>.*?)\s*$' -and $Matches['arg']) {
+            [void]$out.Add([pscustomobject]@{ Index = [int]$Matches['n']; Arg = $Matches['arg'] })
+        }
+    }
+    return @($out)
+}
+
+function Get-JvmOptionKey {
+    # Identity of a JVM option, for matching old against new regardless of value:
+    #   -Dname=value -> -Dname     -XX:+Flag / -XX:Name=v -> -XX:Name     -Xmx4g -> -Xmx (also -Xms -Xss -Xmn)
+    # Anything else (--add-opens=..., -javaagent:..., repeatable options) is matched on the whole arg.
+    param([Parameter(Mandatory)][string]$Arg)
+    $a = $Arg.Trim().Trim('"')
+    if ($a -match '^-D([^=\s]+)') { return "-D$($Matches[1])" }
+    if ($a -match '^-XX:[+-]?([A-Za-z0-9_]+)') { return "-XX:$($Matches[1])" }
+    if ($a -match '^(-Xmx|-Xms|-Xss|-Xmn)') { return $Matches[1] }
+    return $a
+}
+
+$script:WrapperCarryMarker = '# Install-Striim.ps1: JVM options carried forward from '
+
+function Get-WrapperCarryForward {
+    # What to copy from the previous version's wrapper.conf (in the backup) into the new one.
+    #   ToAdd  - options the new file does not have at all: copied verbatim
+    #   Differ - options the new version also sets, to a different value: the NEW value is kept, since
+    #            it may be a deliberate change in the new release; listed so the user can decide
+    # Heap and the cluster settings are excluded: Update-WrapperConfFromInterview owns them (from
+    # agent.conf / startUp.properties), and the interview always wins.
+    param(
+        [Parameter(Mandatory)][string]$BackupDir,
+        [Parameter(Mandatory)][string]$InstallPath,
+        [Parameter(Mandatory)][ValidateSet('A', 'N')][string]$NodeType
+    )
+    $result = [pscustomobject]@{ OldPath = $null; NewPath = $null; ToAdd = @(); Differ = @(); Done = $false }
+    $old = Join-Path $BackupDir $script:WrapperConfRelPaths[$NodeType]
+    if (-not (Test-Path -LiteralPath $old)) {
+        $old = Get-ChildItem -LiteralPath $BackupDir -Recurse -Filter 'wrapper.conf' -File -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+    $new = Resolve-WrapperConfPath -InstallPath $InstallPath -NodeType $NodeType
+    if (-not $old -or -not $new) { return $result }
+    $result.OldPath = $old; $result.NewPath = $new
+    $result.Done = [bool](Select-String -LiteralPath $new -SimpleMatch $script:WrapperCarryMarker -Quiet)
+    $owned = @('-Xmx', '-Xms', '-Dstriim.cluster.clusterName', '-Dstriim.node.servernode.address')
+    $newByKey = @{}
+    foreach ($e in (Get-WrapperAdditionalArgs -Path $new)) {
+        $k = Get-JvmOptionKey -Arg $e.Arg
+        if (-not $newByKey.ContainsKey($k)) { $newByKey[$k] = $e.Arg }
+    }
+    $add = New-Object System.Collections.ArrayList
+    $differ = New-Object System.Collections.ArrayList
+    foreach ($e in (Get-WrapperAdditionalArgs -Path $old)) {
+        $k = Get-JvmOptionKey -Arg $e.Arg
+        if ($owned -contains $k) { continue }
+        if ($newByKey.ContainsKey($k)) {
+            if ($newByKey[$k].Trim() -ne $e.Arg.Trim() -and -not $differ.Contains($k)) { [void]$differ.Add($k) }
+        } elseif (-not $add.Contains($e.Arg)) {
+            [void]$add.Add($e.Arg)
+        }
+    }
+    $result.ToAdd = @($add); $result.Differ = @($differ)
+    return $result
+}
+
+function Add-WrapperAdditionalArgs {
+    # Append JVM options as new wrapper.java.additional.<N> lines (N continuing after the highest
+    # index in use), plus a marker comment, before any 'include =' line. Same encoding as
+    # Set-WrapperProperty: UTF-8 without BOM, CRLF.
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [AllowEmptyCollection()][string[]]$JvmArgs = @(),
+        [Parameter(Mandatory)][string]$Marker
+    )
+    $lines = @(Get-Content -LiteralPath $Path)
+    $max = 0
+    foreach ($e in (Get-WrapperAdditionalArgs -Path $Path)) { if ($e.Index -gt $max) { $max = $e.Index } }
+    $newLines = @($Marker)
+    foreach ($a in $JvmArgs) { $max++; $newLines += "wrapper.java.additional.$max = $a" }
+    $includeIdx = -1
+    for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^\s*include\s*=') { $includeIdx = $i; break } }
+    if ($includeIdx -gt 0) {
+        $lines = @($lines[0..($includeIdx - 1)]) + $newLines + @($lines[$includeIdx..($lines.Count - 1)])
+    } elseif ($includeIdx -eq 0) {
+        $lines = $newLines + @($lines)
+    } else {
+        $lines = @($lines) + $newLines
+    }
+    [System.IO.File]::WriteAllLines($Path, [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function New-WrapperCarryForwardStep {
+    # Runs after the new service is registered and wrapper.conf synced. Only option NAMES are logged,
+    # never values - a JVM option can carry a password (-Djavax.net.ssl.keyStorePassword=...).
+    param([Parameter(Mandatory)][object]$Plan)
+    $iv = $Plan.Interview
+    $backupDir = [string]$Plan.Backup.BackupDir
+    $marker = $script:WrapperCarryMarker + $backupDir
+    return New-InstallStep -Name 'Carry custom JVM options from the previous wrapper.conf' -Test {
+        $r = Get-WrapperCarryForward -BackupDir $backupDir -InstallPath $iv.InstallPath -NodeType $iv.NodeType
+        (-not $r.OldPath) -or (-not $r.NewPath) -or $r.Done
+    }.GetNewClosure() -Action {
+        $r = Get-WrapperCarryForward -BackupDir $backupDir -InstallPath $iv.InstallPath -NodeType $iv.NodeType
+        if (-not $r.OldPath -or -not $r.NewPath) { return }
+        Add-WrapperAdditionalArgs -Path $r.NewPath -JvmArgs $r.ToAdd -Marker $marker
+        if ($r.ToAdd.Count -gt 0) {
+            $names = @($r.ToAdd | ForEach-Object { Get-JvmOptionKey -Arg $_ }) -join ', '
+            Write-Log -Level Info -Message "Copied $($r.ToAdd.Count) custom JVM option(s) into the new wrapper.conf: $names"
+        } else {
+            Write-Log -Level Info -Message 'No custom JVM options in the previous wrapper.conf to carry forward.'
+        }
+        if ($r.Differ.Count -gt 0) {
+            Write-Log -Level Warn -Message ("The new version sets these JVM options to a different value than before; the NEW value was kept: {0}. Previous file: {1}" -f ($r.Differ -join ', '), $r.OldPath)
+        }
+    }.GetNewClosure()
 }
 
 function New-JoinCopyStep {
@@ -4532,6 +4660,19 @@ function Backup-StriimConfig {
         Copy-Item -Path $jar.FullName -Destination (Join-Path $BackupDir 'lib') -Force
         [void]$copied.Add("lib\$($jar.Name)")
     }
+    # The service wrapper.conf (yajsw JVM options). Upgrade and clean reinstall delete it and let the
+    # new version's setup script generate a fresh one, so hand-added JVM options (-Duser.timezone=...,
+    # -XX:... tuning) were silently lost. It is backed up here at its own relative path and never
+    # restored wholesale - the file is version-specific; New-WrapperCarryForwardStep copies only the
+    # extra JVM options into the new file.
+    $wrapper = Resolve-WrapperConfPath -InstallPath $InstallPath -NodeType $NodeType
+    if ($wrapper) {
+        $relative = $wrapper.Substring($InstallPath.TrimEnd('\').Length).TrimStart('\')
+        $dest = Join-Path $BackupDir $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
+        Copy-Item -LiteralPath $wrapper -Destination $dest -Force
+        [void]$copied.Add($relative)
+    }
     Set-Content -Path (Join-Path $BackupDir 'backup-manifest.txt') -Value (
         @("Backed up from $InstallPath on $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')") + @($copied))
     return $BackupDir
@@ -4815,7 +4956,7 @@ function New-UninstallStepList {
     $steps = New-Object System.Collections.ArrayList
 
     if ($un.DoBackup) {
-        [void]$steps.Add((New-InstallStep -Name "Back up config, keystore, log4j, and non-default jars -> $($un.BackupDir)" -Test {
+        [void]$steps.Add((New-InstallStep -Name "Back up config, keystore, log4j, service wrapper.conf, and non-default jars -> $($un.BackupDir)" -Test {
             Test-Path (Join-Path $un.BackupDir 'backup-manifest.txt')
         }.GetNewClosure() -Action {
             Backup-StriimConfig -InstallPath $iv.InstallPath -NodeType $iv.NodeType -BackupDir $un.BackupDir | Out-Null
@@ -4989,7 +5130,7 @@ function Get-ConfigBackupSteps {
     )
     if (-not ($Plan.PSObject.Properties['Backup'] -and $Plan.Backup -and $Plan.Backup.DoBackup)) { return @() }
     $bk = $Plan.Backup
-    return @(New-InstallStep -Name "Back up config, keystore, log4j, and non-default jars -> $($bk.BackupDir)" -Critical:$Critical -Test {
+    return @(New-InstallStep -Name "Back up config, keystore, log4j, service wrapper.conf, and non-default jars -> $($bk.BackupDir)" -Critical:$Critical -Test {
         Test-Path (Join-Path $bk.BackupDir 'backup-manifest.txt')
     }.GetNewClosure() -Action {
         Backup-StriimConfig -InstallPath $bk.InstallPath -NodeType $bk.NodeType -BackupDir $bk.BackupDir | Out-Null
