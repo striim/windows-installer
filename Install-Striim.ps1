@@ -81,7 +81,7 @@ $script:WarningsCollected = New-Object System.Collections.ArrayList
 # Version of THIS installer script. Bump on every change that ships. Shown in the header and the
 # transcript together with a hash of the file actually running, so a stale copy (raw.githubusercontent
 # caches for a few minutes) or a locally edited one is obvious from a screenshot or a log.
-$script:InstallerVersion = '2026.12.09.1'
+$script:InstallerVersion = '2026.12.09.2'
 
 $script:DefaultStriimVersion   = '5.4.0.6'
 $script:MinSupportedVersion    = [version]'5.0'
@@ -4507,9 +4507,9 @@ function New-ConfigBackupChoice {
     $backupDir = Join-Path $backupRoot ('{0}_{1}_{2}' -f $FlowName, $versionLabel, (Get-Date -Format 'yyyyMMdd-HHmmss'))
     $doBackup = $true
     if ($Required) {
-        Write-Log -Level Info -Message "Config, keystore, and non-default lib\ jars will be backed up to $backupDir first."
+        Write-Log -Level Info -Message "Config, keystore, log4j config, service wrapper.conf, and non-default lib\ jars will be backed up to $backupDir first."
     } else {
-        $doBackup = Confirm-UserChoice -Prompt "Back up $($artifacts.ConfigFile | Split-Path -Leaf), the keystore pair, log4j config, and non-default lib\ jars to $backupDir first?" -DefaultChoice 'y'
+        $doBackup = Confirm-UserChoice -Prompt "Back up $($artifacts.ConfigFile | Split-Path -Leaf), the keystore pair, log4j config, service wrapper.conf, and non-default lib\ jars to $backupDir first?" -DefaultChoice 'y'
     }
     return [pscustomobject]@{
         DoBackup = $doBackup; BackupRoot = $backupRoot; BackupDir = $backupDir
@@ -5020,7 +5020,7 @@ function Show-UninstallScopeCard {
     Write-Host ("|   - {0} entry on the machine PATH" -f $libPath)
     if ($un.RemoveAuthDll) { Write-Host '|   - C:\Windows\System32\sqljdbc_auth.dll' }
     Write-Host '| Will KEEP:' -ForegroundColor Green
-    if ($un.DoBackup) { Write-Host ("|   - Backup of config, keystore, log4j, and non-default jars -> {0}" -f $un.BackupDir) }
+    if ($un.DoBackup) { Write-Host ("|   - Backup of config, keystore, log4j, service wrapper.conf, and non-default jars -> {0}" -f $un.BackupDir) }
     if ($un.KeepDownloads) { Write-Host ("|   - downloads\ cache -> {0}_downloads" -f $un.BackupDir) }
     if (-not $un.RemoveAuthDll) { Write-Host '|   - C:\Windows\System32\sqljdbc_auth.dll (other SQL tooling may use it)' }
     Write-Host '|   - Shared components: Java 17, VC++ redistributable, MS OLE DB driver (manual removal hints in the summary)'
@@ -5059,7 +5059,7 @@ function Invoke-MaintenanceUninstall {
     $backupRoot = Join-Path $drive 'striim_backups'
     $backupDir = Join-Path $backupRoot ('uninstall_{0}_{1}' -f $Install.Version, (Get-Date -Format 'yyyyMMdd-HHmmss'))
 
-    $doBackup = Confirm-UserChoice -Prompt "Back up $($artifacts.ConfigFile | Split-Path -Leaf), the keystore pair, and non-default lib\ jars to $backupDir first?" -DefaultChoice 'y'
+    $doBackup = Confirm-UserChoice -Prompt "Back up $($artifacts.ConfigFile | Split-Path -Leaf), the keystore pair, log4j config, service wrapper.conf, and non-default lib\ jars to $backupDir first?" -DefaultChoice 'y'
     $keepDownloads = $false
     if (Test-Path (Join-Path $Install.Path 'downloads')) {
         $keepDownloads = Confirm-UserChoice -Prompt 'Keep the downloads\ cache (useful for a future reinstall; it will move next to the backup dir)?' -DefaultChoice 'y'
