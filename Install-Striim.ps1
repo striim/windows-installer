@@ -81,7 +81,7 @@ $script:WarningsCollected = New-Object System.Collections.ArrayList
 # Version of THIS installer script. Bump on every change that ships. Shown in the header and the
 # transcript together with a hash of the file actually running, so a stale copy (raw.githubusercontent
 # caches for a few minutes) or a locally edited one is obvious from a screenshot or a log.
-$script:InstallerVersion = '2026.12.09.2'
+$script:InstallerVersion = '2026.12.09.3'
 
 $script:DefaultStriimVersion   = '5.4.0.6'
 $script:MinSupportedVersion    = [version]'5.0'
@@ -103,6 +103,13 @@ $script:KeystoreDeferred = $false
 # package. GitHub release assets are immutable, so this URL either works or 404s - it never silently
 # returns different content. Pinned to the JDBC line Striim supports (12.x; 13.x is unsupported).
 $script:SqljdbcAuthVersion = '12.10.0'
+
+# Oracle Instant Client for OJet. Striim's release notes: 'OJet requires Oracle Instant Client version
+# 21.6', and its driver docs use exactly this download. The zip extracts to instantclient_21_6\. If a
+# future Striim release needs another version, change the manifest entry, the zip name and this folder
+# name together.
+$script:OracleInstantClientZip = 'instantclient-basic-windows.x64-21.6.0.0.0dbru.zip'
+$script:OracleInstantClientDirName = 'instantclient_21_6'
 $script:SqljdbcAuthUrl = "https://github.com/microsoft/mssql-jdbc/releases/download/v$script:SqljdbcAuthVersion/mssql-jdbc_auth.zip"
 
 # Shared exit-code table (field lore from msjetchecker.ps1) - one place, no per-step magic numbers.
@@ -1914,7 +1921,7 @@ function New-InstallPlan {
         }
         if ($Mode -in @('Reinstall', 'Upgrade')) {
             & $add "Stop '$($artifacts.ServiceName)' service before cleaning"
-            & $add "Clean existing files under $($Interview.InstallPath) (preserving downloads\ and scripts)"
+            & $add "Clean existing files under $($Interview.InstallPath) (preserving downloads\, logs\, scripts and oracle_instant_client\)"
         }
         & $add "Download $mainZip  ($cachedNote)"
         if ($needs.Java17) { & $add 'Download + silently install Microsoft Build of OpenJDK 17  (missing)' }
@@ -3401,13 +3408,24 @@ function Install-JdbcDriver {
             Copy-Item -Path (Join-Path $script:DownloadDir 'mysql-connector-java-8.0.30.jar') -Destination $libPath -Force
         }
         'oracle' {
-            # Instant Client extracts beside the install; NATIVE_LIBS points at the client dir.
-            $zip = Join-Path $script:DownloadDir 'instantclient-basic-windows.x64-21.6.0.0.0dbru.zip'
+            # Instant Client extracts to <install>\oracle_instant_client\instantclient_21_6. NATIVE_LIBS
+            # points at that exact folder - not 'the first subfolder', which could pick an older client
+            # left beside it - and the folder goes on the machine PATH, as Striim's instructions require
+            # (without it: 'ocijdbc21.dll: Can't find dependent libraries').
+            $agentConf = Join-Path $InstallPath 'conf\agent.conf'
+            $oldNative = [string](Get-ConfigProperty -ConfigPath $agentConf -PropertyName 'NATIVE_LIBS')
+            $zip = Join-Path $script:DownloadDir $script:OracleInstantClientZip
             $targetDir = Join-Path $InstallPath 'oracle_instant_client'
             Expand-Archive -Path $zip -DestinationPath $targetDir -Force
-            $clientDir = Get-ChildItem -Path $targetDir -Directory | Select-Object -First 1
-            if (-not $clientDir) { throw 'Could not determine the Instant Client directory after extraction.' }
-            Set-ConfigFileProperties -ConfigPath (Join-Path $InstallPath 'conf\agent.conf') -Properties ([ordered]@{ 'NATIVE_LIBS' = $clientDir.FullName })
+            $clientDir = Join-Path $targetDir $script:OracleInstantClientDirName
+            if (-not (Test-Path -LiteralPath (Join-Path $clientDir 'oci.dll'))) {
+                throw "Expected the Instant Client in $clientDir after extracting $($script:OracleInstantClientZip), but oci.dll is not there."
+            }
+            Set-ConfigFileProperties -ConfigPath $agentConf -Properties ([ordered]@{ 'NATIVE_LIBS' = $clientDir })
+            if ($oldNative -and ($oldNative.TrimEnd('\') -ine $clientDir.TrimEnd('\'))) {
+                Remove-MachinePathEntry -Entry $oldNative   # a previous client version's PATH entry
+            }
+            Add-MachinePathEntry -Entry $clientDir
         }
         'nonstop' {
             Copy-Item -Path $Driver.ManualPath -Destination $libPath -Force
@@ -3434,14 +3452,26 @@ function Test-JdbcDriverInstalled {
         'postgres' { return (Test-Path (Join-Path $libPath 'postgresql-42.2.27.jar')) }
         'mysql'    { return (Test-Path (Join-Path $libPath 'mysql-connector-java-8.0.30.jar')) }
         'oracle'   {
-            $native = Get-ConfigProperty -ConfigPath (Join-Path $InstallPath 'conf\agent.conf') -PropertyName 'NATIVE_LIBS'
-            return (-not [string]::IsNullOrWhiteSpace($native)) -and (Test-Path $native)
+            # Installed = NATIVE_LIBS names the required client version's folder, that folder holds
+            # oci.dll, and it is on the machine PATH. Any other state (missing, an older client, no
+            # PATH entry) makes 'Add/refresh JDBC drivers' re-install it rather than report it present.
+            return (Test-OracleInstantClientReady -InstallPath $InstallPath)
         }
         'nonstop'  { return (Test-Path (Join-Path $libPath 't4sqlmx.jar')) }
         'teradata' { return (Test-Path (Join-Path $libPath 'terajdbc4.jar')) -and (Test-Path (Join-Path $libPath 'tdgssconfig.jar')) }
         'vertica'  { return @(Get-ChildItem -Path $libPath -Filter 'vertica-jdbc-*.jar' -ErrorAction SilentlyContinue).Count -gt 0 }
         default    { return $false }
     }
+}
+
+function Test-OracleInstantClientReady {
+    param([Parameter(Mandatory)][string]$InstallPath)
+    $native = [string](Get-ConfigProperty -ConfigPath (Join-Path $InstallPath 'conf\agent.conf') -PropertyName 'NATIVE_LIBS')
+    if ([string]::IsNullOrWhiteSpace($native)) { return $false }
+    if ((Split-Path $native.TrimEnd('\') -Leaf) -ine $script:OracleInstantClientDirName) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $native 'oci.dll'))) { return $false }
+    $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    return ((Update-PathValue -CurrentPath $machine -NewEntry $native) -eq $machine)
 }
 
 function Get-JdbcDriverSteps {
@@ -3808,6 +3838,12 @@ function Get-VerifySteps {
                 Test-ClusterReachability -ServerAddress $mdrEndpoint.Hosts -Port $mdrEndpoint.Port
             }.GetNewClosure()))
         }
+    }
+    if ($iv.NodeType -eq 'A' -and (Get-ConfigProperty -ConfigPath (Join-Path $iv.InstallPath 'conf\agent.conf') -PropertyName 'NATIVE_LIBS')) {
+        # OJet agents: after an upgrade this is the check that shows the Instant Client survived.
+        [void]$steps.Add((New-InstallStep -Name "Oracle Instant Client $($script:OracleInstantClientDirName) (NATIVE_LIBS) present and on PATH" -Test {
+            Test-OracleInstantClientReady -InstallPath $iv.InstallPath
+        }.GetNewClosure()))
     }
     [void]$steps.Add((New-InstallStep -Name 'Install drive has >= 10% free disk' -Test {
         $letter = $iv.InstallPath.Substring(0, 1).ToUpper()
@@ -4277,7 +4313,10 @@ function Clear-InstallDirectory {
         Write-Log -Level Info -Message "Current directory is inside $Path; moving to $escape so it can be cleaned."
         Set-Location -LiteralPath $escape
     }
-    $preserveDirs = @('downloads', 'logs')
+    # oracle_instant_client\ (OJet) is kept too: it doesn't depend on the Striim version, agent.conf's
+    # NATIVE_LIBS (carried forward on upgrade) and the machine PATH both point into it, and deleting it
+    # left every OJet source on an upgraded agent unable to load its native libraries.
+    $preserveDirs = @('downloads', 'logs', 'oracle_instant_client')
     $preserveFiles = @((Split-Path $script:ScriptPath -Leaf), 'msjetchecker.ps1', 'install-plan.json')
     try {
         Get-ChildItem -Path $Path -Force | Where-Object {
@@ -4361,7 +4400,13 @@ function ConvertTo-InterviewFromInstall {
         MemMax = [string](Get-ConfigProperty -ConfigPath $configPath -PropertyName 'MEM_MAX')
         MemMin = [string](Get-ConfigProperty -ConfigPath $configPath -PropertyName 'MEM_MIN')
         IntegratedSecurity = (Test-Path 'C:\Windows\System32\sqljdbc_auth.dll')
-        Drivers = @()
+        # An OJet agent (NATIVE_LIBS set) carries the Oracle Instant Client as a driver, so upgrade and
+        # reinstall-from-install keep it correct: the driver step skips a client that is already right
+        # (kept through the clean, on PATH) and re-installs one that is missing, outdated or off PATH.
+        Drivers = @(if ($Install.Type -eq 'A' -and -not [string]::IsNullOrWhiteSpace([string](Get-ConfigProperty -ConfigPath $configPath -PropertyName 'NATIVE_LIBS'))) {
+            $o = $script:JdbcDriverCatalog | Where-Object { $_.Key -eq 'oracle' } | Select-Object -First 1
+            @([pscustomobject]@{ Key = $o.Key; Label = $o.Label; Kind = $o.Kind; ManifestName = $o.ManifestName; ManualPath = $null })
+        } else { @() })
         InstallService = ($Install.ServiceState -ne 'not registered')
         KeystorePassword = $null
         SysPassword = $null
@@ -4990,6 +5035,18 @@ function New-UninstallStepList {
         Remove-MachinePathEntry -Entry $libPath
     }.GetNewClosure()))
 
+    # The Instant Client folder goes with the install directory; its PATH entry has to go explicitly.
+    # Read now - the steps are built before the directory (and agent.conf with it) is removed.
+    $oracleNative = if ($iv.NodeType -eq 'A') { [string](Get-ConfigProperty -ConfigPath (Join-Path $iv.InstallPath 'conf\agent.conf') -PropertyName 'NATIVE_LIBS') } else { '' }
+    if ($oracleNative -and (Test-PathIsInside -Candidate $oracleNative -Parent $iv.InstallPath)) {
+        [void]$steps.Add((New-InstallStep -Name "Remove $oracleNative from the system PATH" -Test {
+            $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+            (Remove-PathEntry -CurrentPath $machine -Entry $oracleNative) -eq $machine
+        }.GetNewClosure() -Action {
+            Remove-MachinePathEntry -Entry $oracleNative
+        }.GetNewClosure()))
+    }
+
     if ($un.RemoveAuthDll) {
         [void]$steps.Add((New-InstallStep -Name 'Remove sqljdbc_auth.dll from C:\Windows\System32' -Test {
             -not (Test-Path 'C:\Windows\System32\sqljdbc_auth.dll')
@@ -5156,7 +5213,7 @@ function Get-ExecutionSteps {
             }.GetNewClosure() -Action {
                 Stop-StriimServiceForce -ServiceName $artifacts.ServiceName -InstallPath $iv.InstallPath -NodeType $iv.NodeType
             }.GetNewClosure()))
-            [void]$steps.Add((New-InstallStep -Name "Clean $($iv.InstallPath) (preserving downloads\ and scripts)" -Critical -Test {
+            [void]$steps.Add((New-InstallStep -Name "Clean $($iv.InstallPath) (preserving downloads\, logs\, scripts and oracle_instant_client\)" -Critical -Test {
                 -not (Test-StriimInstallDir -Path $iv.InstallPath).IsInstall
             }.GetNewClosure() -Action {
                 Clear-InstallDirectory -Path $iv.InstallPath
@@ -5180,7 +5237,7 @@ function Get-ExecutionSteps {
             }.GetNewClosure() -Action {
                 Uninstall-StriimWindowsService -Plan $Plan
             }.GetNewClosure()))
-            [void]$steps.Add((New-InstallStep -Name "Clean $($iv.InstallPath) (preserving downloads\ and scripts)" -Critical -Test {
+            [void]$steps.Add((New-InstallStep -Name "Clean $($iv.InstallPath) (preserving downloads\, logs\, scripts and oracle_instant_client\)" -Critical -Test {
                 -not (Test-StriimInstallDir -Path $iv.InstallPath).IsInstall
             }.GetNewClosure() -Action {
                 Clear-InstallDirectory -Path $iv.InstallPath
