@@ -81,11 +81,15 @@ $script:WarningsCollected = New-Object System.Collections.ArrayList
 # Version of THIS installer script. Bump on every change that ships. Shown in the header and the
 # transcript together with a hash of the file actually running, so a stale copy (raw.githubusercontent
 # caches for a few minutes) or a locally edited one is obvious from a screenshot or a log.
-$script:InstallerVersion = '2026.12.09.3'
+$script:InstallerVersion = '2026.12.10.1'
 
 $script:DefaultStriimVersion   = '5.4.0.6'
 $script:MinSupportedVersion    = [version]'5.0'
 $script:Java17EraVersion       = [version]'5.0.6'   # builds below this are the Java-11 era
+# Striim's 5.4.2 release notes: upgrading a Forwarding Agent to 5.4.2 requires converting the agent
+# keystore from JKS to PKCS12 (FIPS 140-2), using bin\migrateAgentKeystore.bat from the NEW version.
+$script:AgentPkcs12KeystoreVersion = [version]'5.4.2'
+$script:AgentKeystoreMigrateScript = 'bin\migrateAgentKeystore.bat'
 $script:KnownGoodOleDbVersions = @('18.2.3.0', '18.7.4.0')  # extend as QA'd
 
 # The yajsw service definition embeds the install path roughly eight times. Windows caps a process
@@ -1962,6 +1966,9 @@ function New-InstallPlan {
                   elseif (Test-KeystorePasswordsProvided -Interview $Interview) { 'passwords provided' }
                   else { "DEFERRED - $(Get-KeystoreDeferralReason -Interview $Interview)" }
         & $add "Generate keystore via $(Split-Path $artifacts.KeystoreScript -Leaf)  ($pwNote)"
+        if ([bool](Get-OptionalProperty $Interview 'MigrateKeystore')) {
+            & $add 'Convert agent keystore to PKCS12 via migrateAgentKeystore.bat (aks.jks -> aks.p12, required for 5.4.2+)'
+        }
         if (@($Interview.Drivers).Count -gt 0) {
             & $add "Install JDBC drivers: $(@($Interview.Drivers | ForEach-Object { $_.Label }) -join ', ')"
         }
@@ -2060,6 +2067,7 @@ function ConvertTo-PlanDocument {
         JoinStagingDir = (Get-OptionalProperty $iv 'JoinStagingDir'); NodeAddress = (Get-OptionalProperty $iv 'NodeAddress')
         SetInterfaces = [bool](Get-OptionalProperty $iv 'SetInterfaces'); IsTcpIpCluster = [bool](Get-OptionalProperty $iv 'IsTcpIpCluster')
         ServerNodeAddress = (Get-OptionalProperty $iv 'ServerNodeAddress'); SourceMetadataDb = (Get-OptionalProperty $iv 'SourceMetadataDb')
+        MigrateKeystore = [bool](Get-OptionalProperty $iv 'MigrateKeystore')
     }
     $uninstallDoc = if ($Plan.PSObject.Properties['Uninstall']) { $Plan.Uninstall } else { $null }
     $backupDoc = if ($Plan.PSObject.Properties['Backup']) { $Plan.Backup } else { $null }
@@ -2097,6 +2105,7 @@ function ConvertFrom-PlanDocument {
         JoinStagingDir = (Get-OptionalProperty $iv 'JoinStagingDir'); NodeAddress = (Get-OptionalProperty $iv 'NodeAddress')
         SetInterfaces = [bool](Get-OptionalProperty $iv 'SetInterfaces'); IsTcpIpCluster = [bool](Get-OptionalProperty $iv 'IsTcpIpCluster')
         ServerNodeAddress = (Get-OptionalProperty $iv 'ServerNodeAddress'); SourceMetadataDb = (Get-OptionalProperty $iv 'SourceMetadataDb')
+        MigrateKeystore = [bool](Get-OptionalProperty $iv 'MigrateKeystore')
     }
     $uninstall = if ($Document.PSObject.Properties['Uninstall']) { $Document.Uninstall } else { $null }
     $backup = if ($Document.PSObject.Properties['Backup']) { $Document.Backup } else { $null }
@@ -3314,6 +3323,60 @@ function Test-KeystoreFilesExist {
            (Test-Path (Join-Path $iv.InstallPath $artifacts.PwdFile))
 }
 
+function Test-AgentPkcs12KeystoreRequired {
+    # True when the target Agent version needs a PKCS12 agent keystore (5.4.2+).
+    param(
+        [AllowNull()][AllowEmptyString()][string]$NodeType,
+        [AllowNull()][AllowEmptyString()][string]$Version
+    )
+    if ($NodeType -ne 'A' -or [string]::IsNullOrWhiteSpace($Version)) { return $false }
+    $v = ConvertTo-StriimVersion -VersionString $Version
+    return ($null -ne $v) -and ($v -ge $script:AgentPkcs12KeystoreVersion)
+}
+
+function Test-AgentKeystoreIsJksOnly {
+    # True when the agent still has only the JKS keystore (conf\aks.jks present, conf\aks.p12 absent).
+    param([Parameter(Mandatory)][string]$InstallPath)
+    (Test-Path (Join-Path $InstallPath 'conf\aks.jks')) -and -not (Test-Path (Join-Path $InstallPath 'conf\aks.p12'))
+}
+
+function Invoke-AgentKeystoreMigration {
+    # Runs the NEW version's migrateAgentKeystore.bat interactively (it may prompt), the same way the
+    # interactive keystore path does: cmd /c from the install root. Striim's keystore scripts can
+    # exit 0 after aborting, so success is judged by the step's Test (conf\aks.p12 exists), not the
+    # exit code alone. The original aks.jks is also in the pre-upgrade backup for rollback.
+    param([Parameter(Mandatory)][string]$InstallPath)
+    $batPath = Join-Path $InstallPath $script:AgentKeystoreMigrateScript
+    if (-not (Test-Path -LiteralPath $batPath)) {
+        throw "Keystore migration script not found: $batPath. Check that this Striim version ships it, or contact Striim support."
+    }
+    Write-Log -Level Info -Message 'Converting the agent keystore from JKS to PKCS12 (aks.jks -> aks.p12). Answer any prompts from the script below.'
+    Push-Location $InstallPath
+    try {
+        & cmd.exe /c "`"$batPath`""
+        if ($LASTEXITCODE -ne 0) { throw "migrateAgentKeystore.bat exited with code $LASTEXITCODE." }
+    } finally {
+        Pop-Location
+    }
+    if (-not (Test-Path (Join-Path $InstallPath 'conf\aks.p12'))) {
+        throw 'migrateAgentKeystore.bat finished but conf\aks.p12 was not created. Check its output above.'
+    }
+}
+
+function New-AgentKeystoreMigrationStep {
+    # Upgrade to 5.4.2+ with a JKS agent keystore, and the user confirmed the conversion at interview
+    # time. Runs after the restore + keystore steps (so the restored aks.jks is in place) and before the
+    # service is registered and started. Not Critical: a skip leaves the JKS keystore, and the
+    # verify phase then reports it.
+    param([Parameter(Mandatory)][object]$Plan)
+    $iv = $Plan.Interview
+    return New-InstallStep -Name 'Convert agent keystore to PKCS12 via migrateAgentKeystore.bat (aks.jks -> aks.p12, required for 5.4.2+)' -Test {
+        Test-Path (Join-Path $iv.InstallPath 'conf\aks.p12')
+    }.GetNewClosure() -Action {
+        Invoke-AgentKeystoreMigration -InstallPath $iv.InstallPath
+    }.GetNewClosure()
+}
+
 function New-KeystoreStep {
     # When passwords were supplied at interview time this runs the keystore script non-interactively
     # and the install is genuinely complete.
@@ -3569,6 +3632,8 @@ function Get-InstallSteps {
     # list to its first entry for the duration of the call. Both constraints verified on a
     # two-node cluster.
     [void]$steps.Add((New-KeystoreStep -Plan $Plan))
+    # 5.4.2+ Agent upgrade: convert the restored JKS keystore to PKCS12 before the service starts.
+    if ([bool](Get-OptionalProperty $iv 'MigrateKeystore')) { [void]$steps.Add((New-AgentKeystoreMigrationStep -Plan $Plan)) }
     foreach ($s in (Get-JdbcDriverSteps -Plan $Plan)) { [void]$steps.Add($s) }
     foreach ($s in (Get-PatchSteps -TargetVersion $iv.Version -NodeType $iv.NodeType -LibPath (Join-Path $iv.InstallPath 'lib'))) { [void]$steps.Add($s) }
     if ($iv.InstallService) {
@@ -3857,6 +3922,12 @@ function Get-VerifySteps {
     if (-not $script:KeystoreDeferred) {
         [void]$steps.Add((New-InstallStep -Name 'Keystore present (aks/sks .jks and .pwd)' -Test {
             Test-KeystoreFilesExist -Plan $Plan
+        }.GetNewClosure()))
+    }
+    if (Test-AgentPkcs12KeystoreRequired -NodeType $iv.NodeType -Version $iv.Version) {
+        # 5.4.2+: a JKS-only agent keystore means migrateAgentKeystore.bat was skipped or failed.
+        [void]$steps.Add((New-InstallStep -Name 'Agent keystore is PKCS12 (conf\aks.p12, required for 5.4.2+)' -Test {
+            -not (Test-AgentKeystoreIsJksOnly -InstallPath $iv.InstallPath)
         }.GetNewClosure()))
     }
     return @($steps)
@@ -4611,7 +4682,28 @@ function Invoke-MaintenanceUpgrade {
     if (-not $interview.RestoreKeystore) {
         Write-Log -Level Warn -Message 'No keystore pair found in the current install - a new keystore will be generated interactively at the end.'
     }
+    # 5.4.2+ requires a PKCS12 agent keystore. The restored aks.jks would otherwise come back unchanged,
+    # so offer to run the new version's migrateAgentKeystore.bat as part of the plan.
+    $interview | Add-Member -NotePropertyName MigrateKeystore -NotePropertyValue $false -Force
+    $keystoreMigrationDeclined = $false
+    if ($interview.RestoreKeystore -and
+        (Test-AgentPkcs12KeystoreRequired -NodeType $Install.Type -Version $targetVersion) -and
+        (Test-AgentKeystoreIsJksOnly -InstallPath $Install.Path)) {
+        Write-Host ''
+        Write-Log -Level Warn -Message "Striim $targetVersion requires the agent keystore in PKCS12 format, but this agent has conf\aks.jks (JKS)."
+        Write-Host '  The upgrade can run the new version''s bin\migrateAgentKeystore.bat to convert aks.jks -> aks.p12' -ForegroundColor Gray
+        Write-Host '  before the service starts. The original aks.jks stays in the pre-upgrade backup for rollback.' -ForegroundColor Gray
+        if (Confirm-UserChoice -Prompt 'Convert the agent keystore to PKCS12 during the upgrade?' -DefaultChoice 'y') {
+            $interview.MigrateKeystore = $true
+        } else {
+            $keystoreMigrationDeclined = $true
+            Write-Log -Level Warn -Message "Keystore conversion skipped. Run `"$(Join-Path $Install.Path $script:AgentKeystoreMigrateScript)`" from an elevated prompt before starting the agent."
+        }
+    }
     $plan = New-InstallPlan -Interview $interview -Probes (Get-SystemProbes) -Mode 'Upgrade' -Backup $backup
+    if ($keystoreMigrationDeclined) {
+        $plan.Warnings = @($plan.Warnings) + "agent keystore stays JKS (aks.jks); $targetVersion expects PKCS12 - run $($script:AgentKeystoreMigrateScript) before starting the agent"
+    }
     Show-PlanReview -Plan $plan
     if (Confirm-UserChoice -Prompt "Upgrade from $installedVersion to $targetVersion now?" -DefaultChoice 'y') { Invoke-PlanHandoff -Plan $plan }
 }

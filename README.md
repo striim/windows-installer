@@ -708,6 +708,14 @@ Striim version to install [5.4.0.6]: 5.5.0.1
 
 If the target isn't newer than the installed version, you're warned and asked to confirm. The agent keeps its cluster identity — no keystore re-enrollment, no retyped settings — because the keystore, log4j logging config, and non-default jars are restored from the mandatory pre-upgrade backup. Settings you customised in `agent.conf` (for example non-default ports or `smartrouting`) are carried forward too, with your interview answers taking precedence.
 
+**Upgrading an Agent to 5.4.2 or later (keystore conversion).** Starting with 5.4.2, Striim requires the agent keystore in PKCS12 format (FIPS 140-2). If the target version is 5.4.2 or later and the agent still has only `conf\aks.jks`, the wizard asks before building the plan:
+
+```
+Convert the agent keystore to PKCS12 during the upgrade? (Y/n)
+```
+
+Answering **y** adds a step that runs the new version's `bin\migrateAgentKeystore.bat` (aks.jks -> aks.p12) after the keystore is restored and before the service is registered and started. The step passes once `conf\aks.p12` exists; if the script prompts, answer in the same window. The original `aks.jks` stays in the pre-upgrade backup for rollback. Answering **n** leaves the JKS keystore in place, adds a warning to the plan, and the verify phase reports `Agent keystore is PKCS12 (conf\aks.p12, required for 5.4.2+)` as failed until you run the script yourself from an elevated prompt.
+
 **OJet agents.** The Oracle Instant Client folder (`oracle_instant_client\`) is kept through the clean, so `NATIVE_LIBS` stays valid. Upgrades also re-check it as a driver step: a client that is already correct is left alone, and one that is missing, a different version, or missing from the machine PATH is re-installed (its zip is downloaded, or taken from an Agent offline bundle). Verification then reports `Oracle Instant Client instantclient_21_6 (NATIVE_LIBS) present and on PATH`. The new wrapper templates are updated with the full Java 17 path before re-registration, and any remaining bare-`java.exe` service registration belonging to the install (such as `Derby` on a Node) is repaired to the quoted full path.
 
 **JVM options in `wrapper.conf`.** The service's `wrapper.conf` is version-specific, so the upgrade deletes the old one and the new version's setup script generates a fresh one. The old file is saved in the backup, and after the new service is registered the wizard compares the two files' `wrapper.java.additional.N` lines:
